@@ -241,12 +241,23 @@ pub async fn upsert_flow_credential(
 ) -> Result<FlowCredential> {
     let existing =
         credential_for_app_subject(&mut *connection, app.id, &new.provider_subject).await?;
-    let access_token = encryption.encrypt(&write_values.access_token)?;
-    let refresh_token = write_values
-        .refresh_token
-        .as_deref()
-        .map(|token| encryption.encrypt(token))
-        .transpose()?;
+    let access_token = encryption
+        .encrypt(
+            &write_values.access_token,
+            centaur_crypto::EncryptContext::BrokerCredentialsAccessToken,
+        )
+        .await?;
+    let refresh_token = match write_values.refresh_token.as_deref() {
+        Some(token) => Some(
+            encryption
+                .encrypt(
+                    token,
+                    centaur_crypto::EncryptContext::BrokerCredentialsRefreshToken,
+                )
+                .await?,
+        ),
+        None => None,
+    };
     let Some(existing) = existing else {
         let sql = write::insert_returning_sql(
             BrokerCredentialModel::TABLE,

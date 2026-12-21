@@ -278,3 +278,117 @@ export async function replaceSlackExternalTeams(queryClient: QueryClient, text: 
   queryClient.setQueryData(slackTeamsKey, body);
   return body;
 }
+
+export type EncryptionMode = "local_env" | "kms";
+export type DekState = "active" | "decrypt_only" | "retired";
+
+export interface DekRecord {
+  id: number;
+  key_uid: string;
+  kek_resource_name: string;
+  kek_version_name: string;
+  state: DekState;
+  created_by_user_id: number | null;
+  created_at: string;
+  rotated_at: string | null;
+  retired_at: string | null;
+  row_count: number;
+}
+
+export interface TableMigrationCount {
+  table: string;
+  legacy_rows: number;
+  non_active_v2_rows: number;
+  active_v2_rows: number;
+}
+
+export interface BackfillTaskView {
+  task_id: string;
+  state: string;
+  target_dek_id: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface EncryptionOverview {
+  mode: EncryptionMode;
+  kms_key_name: string | null;
+  kms_primary_version: string | null;
+  kms_healthy: boolean | null;
+  kms_error: string | null;
+  legacy_fallback_configured: boolean;
+  active_dek_id: number | null;
+  deks: DekRecord[];
+  tables: TableMigrationCount[];
+  total_legacy_rows: number;
+  total_non_active_v2_rows: number;
+  backfill_task: BackfillTaskView | null;
+}
+
+export interface RewrapSummary {
+  checked: number;
+  rewrapped: number;
+  primary_version: string | null;
+}
+
+const encryptionBase = "/api/v1/console/encryption";
+const encryptionKey = adminKeys.detail("encryption");
+
+export function useEncryptionStatus() {
+  return useQuery({
+    queryKey: encryptionKey,
+    queryFn: ({ signal }) => api.get<DataEnvelope<EncryptionOverview>>(encryptionBase, undefined, signal),
+    select: (body) => body.data,
+    refetchInterval: (query) => {
+      const state = query.state.data?.data?.backfill_task?.state;
+      return state === "pending" || state === "running" || state === "sleeping" ? 3000 : false;
+    },
+  });
+}
+
+export async function rotateDek(queryClient: QueryClient) {
+  try {
+    const body = await api.post<DataEnvelope<DekRecord>>(`${encryptionBase}/deks/rotate`);
+    return body.data;
+  } finally {
+    await queryClient.invalidateQueries({ queryKey: encryptionKey });
+  }
+}
+
+export async function rewrapDeks(queryClient: QueryClient) {
+  try {
+    const body = await api.post<DataEnvelope<RewrapSummary>>(`${encryptionBase}/deks/rewrap`);
+    return body.data;
+  } finally {
+    await queryClient.invalidateQueries({ queryKey: encryptionKey });
+  }
+}
+
+export async function retireDek(queryClient: QueryClient, id: number) {
+  try {
+    const body = await api.post<DataEnvelope<DekRecord>>(`${encryptionBase}/deks/${id}/retire`);
+    return body.data;
+  } finally {
+    await queryClient.invalidateQueries({ queryKey: encryptionKey });
+  }
+}
+
+export async function startEncryptionBackfill(queryClient: QueryClient) {
+  try {
+    const body = await api.post<DataEnvelope<{ task_id: string; target_dek_id: number }>>(`${encryptionBase}/backfill`);
+    return body.data;
+  } finally {
+    await queryClient.invalidateQueries({ queryKey: encryptionKey });
+  }
+}
+
+export async function cancelEncryptionBackfill(queryClient: QueryClient, taskId: string) {
+  try {
+    const body = await api.post<DataEnvelope<{ task_id: string; cancelled: boolean }>>(
+      `${encryptionBase}/backfill/${encodeURIComponent(taskId)}/cancel`,
+    );
+    return body.data;
+  } finally {
+    await queryClient.invalidateQueries({ queryKey: encryptionKey });
+  }
+}

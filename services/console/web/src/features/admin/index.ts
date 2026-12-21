@@ -20,6 +20,7 @@ const admin: FeatureModule = {
     { path: "/console/api_keys", lazy: () => import("./pages/ApiKeysPage").then((m) => ({ Component: m.default })) },
     { path: "/console/settings", loader: () => redirect("/console/settings/edit") },
     { path: "/console/settings/edit", lazy: () => import("./pages/SystemSettingsPage").then((m) => ({ Component: m.default })) },
+    { path: "/console/encryption", lazy: () => import("./pages/EncryptionPage").then((m) => ({ Component: m.default })) },
   ],
   controlTabs: [
     { id: "users", label: "Users", to: "/console/users", order: 60, visible: (me) => me.nav.users },
@@ -43,6 +44,13 @@ const admin: FeatureModule = {
       to: "/console/settings/edit",
       match: "/console/settings",
       order: 80,
+      visible: (me) => me.nav.settings,
+    },
+    {
+      id: "encryption",
+      label: "Encryption",
+      to: "/console/encryption",
+      order: 85,
       visible: (me) => me.nav.settings,
     },
   ],

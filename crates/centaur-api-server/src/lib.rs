@@ -16,7 +16,14 @@ pub mod types;
 
 pub use auth::{ApiAuthConfig, ApiAuthConfigError};
 pub use centaur_session_runtime::{SandboxRuntime, SessionRuntime};
+pub use console::areas::admin::encryption::ConsoleEncryptionRuntime;
 pub use console::validate_boolean_settings;
+pub async fn start_console_encryption_worker(
+    absurd_pool: sqlx::PgPool,
+    cipher: std::sync::Arc<centaur_crypto::SecretCipher>,
+) -> Result<ConsoleEncryptionRuntime, absurd::Error> {
+    console::areas::admin::encryption::start_encryption_worker(absurd_pool, cipher).await
+}
 pub use console_session::{ConsoleSessionConfig, ConsoleSessionConfigError};
 pub use error::ApiError;
 pub use hands::HandsRuntime;

@@ -8,6 +8,19 @@ secretManager:
   envPrefix: ""
   existingSecretName: centaur-infra-env
 
+# Database column encryption (Cloud KMS / Cloud HSM envelope encryption).
+# When kms.enabled is false (default), services use the legacy Active Record
+# env vars from secretManager.existingSecretName.
+encryption:
+  kms:
+    enabled: false
+    # Full GCP Cloud KMS CryptoKey resource path (non-secret):
+    # projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>
+    keyName: ""
+  # Mount legacy AR encryption env vars as a read-only fallback during KMS
+  # migration. Set false once Console -> Encryption reports 0 legacy rows.
+  legacyEnvFallback: true
+
 firewall:
   # Name fields select Kubernetes Secrets (they may be the same Secret); Key
   # fields select the PEM entries inside them.
@@ -523,6 +536,9 @@ agentSandbox:
 # for POST /api/v1/proxy/sync while all operator/admin traffic continues to use
 # Console. The service reads Console's database directly.
 proxySync:
+  # Optional Kubernetes ServiceAccount name (for example GKE Workload Identity
+  # with decrypt-only Cloud KMS permissions).
+  serviceAccountName: ""
   # Deployment-owned WSS destinations that granted SSH keys may reach.
   # Example: [{host: "*.dev.example.com", path: /events/events, username: dev}]
   # Empty denies dynamic targets. Exact paths and TLS verification are mandatory.
@@ -660,6 +676,9 @@ apiClients:
 # the `centaur.companyContextValues` helper), and wins for keys set under both.
 companyContext:
   enabled: false
+  # Optional Kubernetes ServiceAccount name (for example GKE Workload Identity
+  # with decrypt-only Cloud KMS permissions).
+  serviceAccountName: ""
   replicaCount: 1
   nodeSelector: {}
   affinity: {}

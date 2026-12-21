@@ -395,7 +395,7 @@ impl AppWrite {
         }
     }
 
-    fn apply(&mut self, data: &OauthAppInput, encryption: &OauthEncryption) {
+    async fn apply(&mut self, data: &OauthAppInput, encryption: &OauthEncryption) {
         // A PUT upsert by slug sets the slug before assignment; a blank body
         // value must not wipe it.
         match &data.slug {
@@ -431,7 +431,13 @@ impl AppWrite {
         match &data.client_secret {
             Patch::Value(secret) if !blank(secret) => {
                 self.client_secret_plain = Some(secret.clone());
-                self.client_secret_stored = encryption.encrypt(secret).ok();
+                self.client_secret_stored = encryption
+                    .encrypt(
+                        secret,
+                        centaur_crypto::EncryptContext::OauthAppsClientSecret,
+                    )
+                    .await
+                    .ok();
             }
             Patch::Null => {
                 self.client_secret_plain = None;
@@ -604,7 +610,7 @@ async fn save_app(
         Some(app) => AppWrite::from_existing(app),
         None => AppWrite::new(created_by_id, identity_slug),
     };
-    write.apply(data, &encryption);
+    write.apply(data, &encryption).await;
     let errors = validate_app(pool, &write, existing.as_ref()).await;
     if !errors.is_empty() {
         return Err(errors.into());
@@ -896,14 +902,17 @@ async fn provider_details(app: &OauthApp, credential: &BrokerCredential) -> Opti
         return None;
     }
     let encryption = OauthEncryption::from_env()?;
-    let access_token = credential
-        .access_token
-        .as_deref()
-        .map(|ciphertext| encryption.decrypt(ciphertext))
-        .transpose()
-        .ok()
-        .flatten()
-        .filter(|token| !token.is_empty())?;
+    let access_token = match credential.access_token.as_deref() {
+        Some(ciphertext) => encryption
+            .decrypt(
+                ciphertext,
+                centaur_crypto::EncryptContext::BrokerCredentialsAccessToken,
+            )
+            .await
+            .ok(),
+        None => None,
+    }
+    .filter(|token| !token.is_empty())?;
     let subject = credential.provider_subject.clone().unwrap_or_default();
     Some(
         provider
@@ -974,7 +983,11 @@ pub(super) async fn console_preset(
             };
             let encryption = OauthEncryption::from_env().ok_or_else(config_failure)?;
             let secret = encryption
-                .encrypt(&client_secret)
+                .encrypt(
+                    &client_secret,
+                    centaur_crypto::EncryptContext::OauthAppsClientSecret,
+                )
+                .await
                 .map_err(|_| config_failure())?;
             let new = NewOauthApp {
                 slug: attributes.slug.clone(),
@@ -1202,15 +1215,21 @@ pub(super) async fn console_disconnect(
     let outcome = match endpoint {
         None => "local_only",
         Some(endpoint) => {
-            let client_secret = app
+            let client_secret = match app
                 .client_secret
                 .as_deref()
                 .filter(|secret| !secret.is_empty())
-                .map(|secret| encryption.decrypt(secret))
-                .transpose()
-                .ok()
-                .flatten()
-                .filter(|secret| !secret.is_empty());
+            {
+                Some(secret) => encryption
+                    .decrypt(
+                        secret,
+                        centaur_crypto::EncryptContext::OauthAppsClientSecret,
+                    )
+                    .await
+                    .ok(),
+                None => None,
+            }
+            .filter(|secret| !secret.is_empty());
             let mut requests = Vec::new();
             for (token, hint) in [
                 (tokens.refresh_token.as_deref(), "refresh_token"),
@@ -1311,8 +1330,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn app_write_null_clears_stored_client_secret() {
+    #[tokio::test]
+    async fn app_write_null_clears_stored_client_secret() {
         let encryption = OauthEncryption::new(
             "test-primary-key-00000000000000000000000000000000",
             "test-salt-00000000000000000000000000000000",
@@ -1322,7 +1341,7 @@ mod tests {
             client_secret: Patch::Null,
             ..Default::default()
         };
-        write.apply(&input, &encryption);
+        write.apply(&input, &encryption).await;
         assert!(write.client_secret_plain.is_none());
         assert!(write.client_secret_stored.is_none());
         assert!(write.new_app().client_secret.is_none());

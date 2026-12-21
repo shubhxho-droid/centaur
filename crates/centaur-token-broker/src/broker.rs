@@ -3,7 +3,7 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
-use active_record_encryption::ActiveRecordEncryption;
+use centaur_crypto::SecretCipher;
 use chrono::{NaiveDateTime, TimeDelta, Utc};
 use futures_util::{StreamExt, stream};
 use sqlx::PgPool;
@@ -22,7 +22,7 @@ use crate::{
 #[derive(Clone)]
 pub(crate) struct Broker {
     pub pool: PgPool,
-    pub encryption: Arc<ActiveRecordEncryption>,
+    pub encryption: Arc<SecretCipher>,
     pub client: TokenClient,
     pub concurrency: usize,
 }

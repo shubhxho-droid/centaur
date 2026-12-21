@@ -243,6 +243,11 @@ spec:
                 secretKeyRef:
                   name: {{ include "centaur.secretEnvName" . }}
                   key: {{ printf "%sIRON_CONTROL_SECRET_KEY_BASE" .Values.secretManager.envPrefix }}
+{{- if .Values.encryption.kms.enabled }}
+            - name: CENTAUR_KMS_KEY_NAME
+              value: {{ required "encryption.kms.keyName is required when encryption.kms.enabled is true" .Values.encryption.kms.keyName | quote }}
+{{- end }}
+{{- if or (not .Values.encryption.kms.enabled) .Values.encryption.legacyEnvFallback }}
             - name: CENTAUR_CONSOLE_AR_ENCRYPTION_PRIMARY_KEY
               valueFrom:
                 secretKeyRef:
@@ -253,6 +258,7 @@ spec:
                 secretKeyRef:
                   name: {{ include "centaur.secretEnvName" . }}
                   key: {{ printf "%sIRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT" .Values.secretManager.envPrefix }}
+{{- end }}
             - name: CENTAUR_CONSOLE_PASSWORD_LOGIN_ENABLED
               value: {{ $console.passwordLoginEnabled | quote }}
             - name: CENTAUR_CONSOLE_API_CLIENTS_ENABLED

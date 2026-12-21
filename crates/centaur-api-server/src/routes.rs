@@ -82,6 +82,9 @@ pub struct AppState {
     /// with the rest of the runtime, so routes can be mounted before it is
     /// ready.
     hands_enabled: bool,
+    /// Absurd client + worker for the `console_encryption` queue (backfill & KEK rewrap).
+    encryption_absurd:
+        Arc<RwLock<Option<crate::console::areas::admin::encryption::ConsoleEncryptionRuntime>>>,
 }
 
 #[derive(Clone)]
@@ -102,6 +105,7 @@ impl AppState {
             console_write_db: None,
             console_session: None,
             hands_enabled: false,
+            encryption_absurd: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -163,6 +167,30 @@ impl AppState {
             .ok_or_else(|| {
                 ApiError::ServiceUnavailable("the console database is not configured".to_owned())
             })
+    }
+
+    pub fn set_encryption_absurd(
+        &self,
+        runtime: crate::console::areas::admin::encryption::ConsoleEncryptionRuntime,
+    ) {
+        let mut guard = self
+            .encryption_absurd
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(runtime);
+    }
+
+    pub(crate) fn encryption_absurd(
+        &self,
+    ) -> Option<crate::console::areas::admin::encryption::ConsoleEncryptionRuntime> {
+        self.encryption_absurd
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn db_pool(&self) -> Option<PgPool> {
+        self.initialized()?.pool
     }
 
     pub(crate) fn console_session(&self) -> Option<&ConsoleSessionConfig> {

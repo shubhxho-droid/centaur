@@ -2366,6 +2366,12 @@ impl From<active_record_encryption::Error> for SkillWriteError {
     }
 }
 
+impl From<centaur_crypto::CryptoError> for SkillWriteError {
+    fn from(error: centaur_crypto::CryptoError) -> Self {
+        Self::Error(error.into())
+    }
+}
+
 pub type SkillWriteResult<T> = std::result::Result<T, SkillWriteError>;
 
 /// The skill validations, with `content` errors reported under `content` (the
@@ -3091,7 +3097,7 @@ mod key_rules {
 /// when the body sent one.
 pub async fn save_personal_ssh_key(
     pool: &PgPool,
-    encryption: &active_record_encryption::ActiveRecordEncryption,
+    encryption: &centaur_crypto::SecretCipher,
     owner_id: i64,
     name: Option<&str>,
     submitted: Option<&str>,
@@ -3176,7 +3182,11 @@ pub async fn save_personal_ssh_key(
                      WHERE ssh_key_secret_id = $1",
                 )
                 .bind(id)
-                .bind(encryption.encrypt(secret)?)
+                .bind(
+                    encryption
+                        .encrypt(secret, centaur_crypto::EncryptContext::SecretSourcesSecret)
+                        .await?,
+                )
                 .execute(&mut *tx)
                 .await?;
             }
@@ -3198,7 +3208,14 @@ pub async fn save_personal_ssh_key(
                  VALUES ($1, 'control_plane', $2, '{}'::jsonb, now(), now())",
             )
             .bind(id)
-            .bind(encryption.encrypt(secret.unwrap_or_default())?)
+            .bind(
+                encryption
+                    .encrypt(
+                        secret.unwrap_or_default(),
+                        centaur_crypto::EncryptContext::SecretSourcesSecret,
+                    )
+                    .await?,
+            )
             .execute(&mut *tx)
             .await?;
         }

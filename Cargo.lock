@@ -539,6 +539,7 @@ dependencies = [
 name = "centaur-api-server"
 version = "0.1.0"
 dependencies = [
+ "absurd-sdk",
  "active-record-encryption",
  "aes-gcm",
  "async-trait",
@@ -548,6 +549,7 @@ dependencies = [
  "centaur-activity-summary",
  "centaur-codemode-protocol",
  "centaur-console-db",
+ "centaur-crypto",
  "centaur-hands",
  "centaur-iron-control",
  "centaur-iron-proxy",
@@ -681,6 +683,7 @@ dependencies = [
  "active-record-encryption",
  "anyhow",
  "axum",
+ "centaur-crypto",
  "chrono",
  "clap",
  "futures-util",
@@ -712,6 +715,7 @@ dependencies = [
  "active-record-encryption",
  "base64 0.23.1",
  "bcrypt",
+ "centaur-crypto",
  "chrono",
  "chrono-tz",
  "garde",
@@ -729,6 +733,27 @@ dependencies = [
  "time",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "centaur-crypto"
+version = "0.1.0"
+dependencies = [
+ "active-record-encryption",
+ "aes-gcm",
+ "async-trait",
+ "base64 0.23.1",
+ "chrono",
+ "getrandom 0.4.4",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -831,6 +856,7 @@ dependencies = [
  "axum",
  "centaur-codemode-protocol",
  "centaur-console-db",
+ "centaur-crypto",
  "chrono",
  "crc32fast",
  "hex",
@@ -999,6 +1025,7 @@ dependencies = [
  "active-record-encryption",
  "axum",
  "base64 0.23.1",
+ "centaur-crypto",
  "chrono",
  "clap",
  "futures-util",
@@ -6827,6 +6854,7 @@ dependencies = [
  "tokio-stream",
  "tracing",
  "url",
+ "uuid",
  "webpki-roots",
 ]
 
@@ -6895,6 +6923,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -6931,6 +6960,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tracing",
+ "uuid",
  "whoami",
 ]
 
@@ -6958,6 +6988,7 @@ dependencies = [
  "time",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]

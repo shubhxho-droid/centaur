@@ -4,7 +4,7 @@ mod args;
 use centaur_api_server::{
     ApiAuthConfig, AppState, build_router_with_app_state, partition_slack_external_team_ids,
     spawn_scheduled_task_scheduler, spawn_slack_channel_catalog_refresh,
-    warm_slack_public_channel_cache,
+    start_console_encryption_worker, warm_slack_public_channel_cache,
 };
 use centaur_session_runtime::{
     BotBrainConfig, ModelRoute, ModelRoutingConfig, PromptSkill, SessionRuntime, SystemPromptSource,
@@ -50,7 +50,26 @@ async fn main() -> Result<(), ServerError> {
         app_state = app_state.with_console_db(pool);
     }
     if let Some(pool) = args.console_write_db() {
-        app_state = app_state.with_console_write_db(pool);
+        app_state = app_state.with_console_write_db(pool.clone());
+        match centaur_crypto::SecretCipher::from_env(
+            pool,
+            "CENTAUR_CONSOLE_AR_ENCRYPTION_PRIMARY_KEY",
+            "CENTAUR_CONSOLE_AR_ENCRYPTION_KEY_DERIVATION_SALT",
+        ) {
+            Ok(cipher) => {
+                info!(
+                    mode = ?cipher.mode(),
+                    legacy_fallback = cipher.has_legacy_fallback(),
+                    "initialized Console database encryption cipher"
+                );
+                centaur_console_db::areas::encryption::init_global_cipher(std::sync::Arc::new(
+                    cipher,
+                ));
+            }
+            Err(error) => {
+                warn!(%error, "Console database encryption cipher not configured");
+            }
+        }
     }
     if let Some(config) = console_session {
         app_state = app_state.with_console_session(config);
@@ -351,6 +370,12 @@ async fn initialize_runtime(args: Args, app_state: AppState) -> Result<(), Serve
     // api-rs keeps the Console's Slack channel catalog current.
     if let Some(console_db) = args.console_write_db() {
         spawn_slack_channel_catalog_refresh(console_db);
+        if let Ok(cipher) = centaur_console_db::areas::encryption::global_cipher() {
+            match start_console_encryption_worker(pool.clone(), cipher).await {
+                Ok(absurd) => app_state.set_encryption_absurd(absurd),
+                Err(error) => warn!(%error, "failed to start console encryption absurd worker"),
+            }
+        }
     }
     let workflows = Some(workflows);
 

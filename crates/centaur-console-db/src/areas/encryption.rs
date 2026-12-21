@@ -1,24 +1,29 @@
-//! Console's Active Record encryption key, read from the Console service
-//! environment.
+//! Console's database column encryption.
 //!
-//! Several Console attributes are Active Record `encrypts` columns: inline
-//! secret values (`secret_sources.secret`) and personal SSH private keys. The
-//! API server writes them in that format, so stored ciphertext stays readable
-//! by the proxy, and it decrypts a stored value only when a write retains or
-//! compares one. This is the single place that reads the key material; every
-//! area shares it, and missing configuration is an error rather than a silent
-//! plaintext write.
+//! Several Console attributes are encrypted at rest (`secret_sources.secret`,
+//! `oauth_apps.client_secret`, `broker_credentials.*`, `bots.slack_*`).
+//!
+//! When `api-rs` starts up, it initializes the global [`SecretCipher`] via
+//! [`init_global_cipher`] (using Cloud KMS/HSM when `CENTAUR_KMS_KEY_NAME` is
+//! set, with optional legacy Active Record fallback). Tests and local callers
+//! that do not call `init_global_cipher` fall back lazily to legacy env vars
+//! (`CENTAUR_CONSOLE_AR_ENCRYPTION_*`).
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-use active_record_encryption::{ActiveRecordEncryption, Error as EncryptionError};
+use centaur_crypto::{EncryptContext, SecretCipher};
 
 use crate::{Error, Result};
 
-static ENCRYPTION: OnceLock<std::result::Result<ActiveRecordEncryption, String>> = OnceLock::new();
+static GLOBAL_CIPHER: OnceLock<Arc<SecretCipher>> = OnceLock::new();
+static LEGACY_FALLBACK: OnceLock<std::result::Result<Arc<SecretCipher>, String>> = OnceLock::new();
 
-/// The configured key material, from the Console service environment. This is
-/// the only place those variables are read.
+/// Installs the process-wide [`SecretCipher`] built by `api-rs` at startup.
+pub fn init_global_cipher(cipher: Arc<SecretCipher>) {
+    let _ = GLOBAL_CIPHER.set(cipher);
+}
+
+/// The configured legacy key material, from the Console service environment.
 pub fn keys() -> Result<(String, String)> {
     let primary_key = std::env::var("CENTAUR_CONSOLE_AR_ENCRYPTION_PRIMARY_KEY").ok();
     let salt = std::env::var("CENTAUR_CONSOLE_AR_ENCRYPTION_KEY_DERIVATION_SALT").ok();
@@ -27,7 +32,7 @@ pub fn keys() -> Result<(String, String)> {
             Ok((primary_key, salt))
         }
         _ => Err(Error::InvalidData(
-            "CENTAUR_CONSOLE_AR_ENCRYPTION_PRIMARY_KEY and \
+            "CENTAUR_KMS_KEY_NAME or CENTAUR_CONSOLE_AR_ENCRYPTION_PRIMARY_KEY and \
              CENTAUR_CONSOLE_AR_ENCRYPTION_KEY_DERIVATION_SALT must be set to read or \
              write Console secret values"
                 .to_owned(),
@@ -35,25 +40,28 @@ pub fn keys() -> Result<(String, String)> {
     }
 }
 
-/// The configured key, built once from `CENTAUR_CONSOLE_AR_ENCRYPTION_*`.
-pub fn active_record_encryption() -> Result<&'static ActiveRecordEncryption> {
-    ENCRYPTION
+/// Returns the active [`SecretCipher`], preferring the startup-initialized
+/// cipher (KMS or local) and falling back to legacy env vars in tests.
+pub fn global_cipher() -> Result<Arc<SecretCipher>> {
+    if let Some(cipher) = GLOBAL_CIPHER.get() {
+        return Ok(Arc::clone(cipher));
+    }
+    LEGACY_FALLBACK
         .get_or_init(|| {
             let (primary_key, salt) = keys().map_err(|error| error.to_string())?;
-            Ok(ActiveRecordEncryption::new(&primary_key, &salt))
+            Ok(Arc::new(SecretCipher::legacy_only(&primary_key, &salt)))
         })
         .as_ref()
+        .map(Arc::clone)
         .map_err(|message| Error::InvalidData(message.clone()))
 }
 
-pub fn encrypt(plaintext: &str) -> Result<String> {
-    Ok(active_record_encryption()?.encrypt(plaintext)?)
+pub async fn encrypt(plaintext: &str, ctx: EncryptContext) -> Result<String> {
+    let cipher = global_cipher()?;
+    Ok(cipher.encrypt(plaintext, ctx).await?)
 }
 
-pub fn decrypt(ciphertext: &str) -> Result<String> {
-    active_record_encryption().and_then(|encryption| {
-        encryption
-            .decrypt(ciphertext)
-            .map_err(|error: EncryptionError| Error::Encryption(error))
-    })
+pub async fn decrypt(ciphertext: &str, ctx: EncryptContext) -> Result<String> {
+    let cipher = global_cipher()?;
+    Ok(cipher.decrypt(ciphertext, ctx).await?)
 }

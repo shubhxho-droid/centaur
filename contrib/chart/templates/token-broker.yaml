@@ -77,6 +77,11 @@ spec:
                   key: {{ printf "%sIRON_CONTROL_DATABASE_URL" $prefix }}
             - name: IRON_CONTROL_DATABASE_NAME
               value: {{ $console.database.name | quote }}
+{{- if .Values.encryption.kms.enabled }}
+            - name: CENTAUR_KMS_KEY_NAME
+              value: {{ required "encryption.kms.keyName is required when encryption.kms.enabled is true" .Values.encryption.kms.keyName | quote }}
+{{- end }}
+{{- if or (not .Values.encryption.kms.enabled) .Values.encryption.legacyEnvFallback }}
             - name: IRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY
               valueFrom:
                 secretKeyRef:
@@ -87,6 +92,7 @@ spec:
                 secretKeyRef:
                   name: {{ $secretEnv }}
                   key: {{ printf "%sIRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT" $prefix }}
+{{- end }}
             - name: RUST_LOG
               value: info
 {{- if $wiAudience }}
