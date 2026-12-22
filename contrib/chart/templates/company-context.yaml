@@ -223,4 +223,7 @@ spec:
     - ports:
         - protocol: TCP
           port: 443
+{{- if .Values.encryption.kms.enabled }}
+    {{- include "centaur.gcpMetadataEgress" . | nindent 4 }}
+{{- end }}
 {{- end }}

@@ -350,6 +350,10 @@ struct AppWrite {
     owner_only_touched: Option<bool>,
     #[garde(skip)]
     created_by_id: i64,
+    #[garde(skip)]
+    secret_uid: uuid::Uuid,
+    #[garde(skip)]
+    encryption_dek_id: Option<i64>,
 }
 
 impl AppWrite {
@@ -371,6 +375,8 @@ impl AppWrite {
             shared_touched: None,
             owner_only_touched: None,
             created_by_id,
+            secret_uid: uuid::Uuid::new_v4(),
+            encryption_dek_id: None,
         }
     }
 
@@ -392,10 +398,16 @@ impl AppWrite {
             shared_touched: None,
             owner_only_touched: None,
             created_by_id: app.created_by_id,
+            secret_uid: app.secret_uid,
+            encryption_dek_id: app.encryption_dek_id,
         }
     }
 
-    async fn apply(&mut self, data: &OauthAppInput, encryption: &OauthEncryption) {
+    async fn apply(
+        &mut self,
+        data: &OauthAppInput,
+        encryption: &OauthEncryption,
+    ) -> Result<(), ConsoleError> {
         // A PUT upsert by slug sets the slug before assignment; a blank body
         // value must not wipe it.
         match &data.slug {
@@ -431,17 +443,21 @@ impl AppWrite {
         match &data.client_secret {
             Patch::Value(secret) if !blank(secret) => {
                 self.client_secret_plain = Some(secret.clone());
-                self.client_secret_stored = encryption
-                    .encrypt(
+                let (dek_id, encrypted) = encryption
+                    .encrypt_for_row(
                         secret,
                         centaur_crypto::EncryptContext::OauthAppsClientSecret,
+                        self.secret_uid,
                     )
                     .await
-                    .ok();
+                    .map_err(ConsoleError::from)?;
+                self.client_secret_stored = Some(encrypted);
+                self.encryption_dek_id = dek_id;
             }
             Patch::Null => {
                 self.client_secret_plain = None;
                 self.client_secret_stored = None;
+                self.encryption_dek_id = None;
             }
             Patch::Value(_) | Patch::Missing => {}
         }
@@ -466,6 +482,7 @@ impl AppWrite {
         if let Some(value) = data.always_available {
             self.always_available = value;
         }
+        Ok(())
     }
 
     fn new_app(&self) -> NewOauthApp {
@@ -476,6 +493,8 @@ impl AppWrite {
             provider: self.provider.clone(),
             client_id: self.client_id.clone(),
             client_secret: self.client_secret_stored.clone(),
+            secret_uid: self.secret_uid,
+            encryption_dek_id: self.encryption_dek_id,
             allowed_scopes: self.allowed_scopes.clone(),
             provider_config: self.provider_config.clone(),
             enabled: self.enabled,
@@ -610,7 +629,7 @@ async fn save_app(
         Some(app) => AppWrite::from_existing(app),
         None => AppWrite::new(created_by_id, identity_slug),
     };
-    write.apply(data, &encryption).await;
+    write.apply(data, &encryption).await?;
     let errors = validate_app(pool, &write, existing.as_ref()).await;
     if !errors.is_empty() {
         return Err(errors.into());
@@ -904,9 +923,10 @@ async fn provider_details(app: &OauthApp, credential: &BrokerCredential) -> Opti
     let encryption = OauthEncryption::from_env()?;
     let access_token = match credential.access_token.as_deref() {
         Some(ciphertext) => encryption
-            .decrypt(
+            .decrypt_for_row(
                 ciphertext,
                 centaur_crypto::EncryptContext::BrokerCredentialsAccessToken,
+                credential.secret_uid,
             )
             .await
             .ok(),
@@ -982,10 +1002,12 @@ pub(super) async fn console_preset(
                 Err(_) => return Err(preset_failed()),
             };
             let encryption = OauthEncryption::from_env().ok_or_else(config_failure)?;
-            let secret = encryption
-                .encrypt(
+            let secret_uid = uuid::Uuid::new_v4();
+            let (encryption_dek_id, secret) = encryption
+                .encrypt_for_row(
                     &client_secret,
                     centaur_crypto::EncryptContext::OauthAppsClientSecret,
+                    secret_uid,
                 )
                 .await
                 .map_err(|_| config_failure())?;
@@ -996,6 +1018,8 @@ pub(super) async fn console_preset(
                 provider: attributes.provider.to_owned(),
                 client_id,
                 client_secret: Some(secret),
+                secret_uid,
+                encryption_dek_id,
                 allowed_scopes: attributes.allowed_scopes.clone(),
                 provider_config: setup.provider_config.clone(),
                 enabled: true,
@@ -1221,9 +1245,10 @@ pub(super) async fn console_disconnect(
                 .filter(|secret| !secret.is_empty())
             {
                 Some(secret) => encryption
-                    .decrypt(
+                    .decrypt_for_row(
                         secret,
                         centaur_crypto::EncryptContext::OauthAppsClientSecret,
+                        app.secret_uid,
                     )
                     .await
                     .ok(),
@@ -1341,7 +1366,7 @@ mod tests {
             client_secret: Patch::Null,
             ..Default::default()
         };
-        write.apply(&input, &encryption).await;
+        write.apply(&input, &encryption).await.unwrap();
         assert!(write.client_secret_plain.is_none());
         assert!(write.client_secret_stored.is_none());
         assert!(write.new_app().client_secret.is_none());

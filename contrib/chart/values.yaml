@@ -773,6 +773,9 @@ companyContext:
 apiRs:
   enabled: true
   replicaCount: 1
+  # Optional annotations for api-rs's ServiceAccount (for example GKE Workload
+  # Identity `iam.gke.io/gcp-service-account`).
+  serviceAccountAnnotations: {}
   # Node steering for api-rs pods. Use tolerations with a matching nodeSelector
   # to schedule onto a dedicated tainted node pool. Empty values leave
   # placement to the default scheduler.

@@ -411,3 +411,22 @@ sync-token).
       name: {{ required "codemode.executor.existingSecretName is required when brain.enabled=true" .root.Values.codemode.executor.existingSecretName | quote }}
       key: {{ .key }}
 {{- end -}}
+
+{{- /*
+GKE Workload Identity metadata server egress rules (169.254.169.252:988 is
+required on GKE Dataplane V2).
+*/ -}}
+{{- define "centaur.gcpMetadataEgress" -}}
+- to:
+    - ipBlock:
+        cidr: 169.254.169.254/32
+  ports:
+    - protocol: TCP
+      port: 80
+- to:
+    - ipBlock:
+        cidr: 169.254.169.252/32
+  ports:
+    - protocol: TCP
+      port: 988
+{{- end -}}

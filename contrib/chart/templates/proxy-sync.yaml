@@ -191,3 +191,10 @@ spec:
           port: {{ .Values.proxySync.port }}
   egress:
     {{- include "centaur.postgresEgress" . | nindent 4 }}
+{{- if .Values.encryption.kms.enabled }}
+    # HTTPS to Cloud KMS and GKE Workload Identity metadata server.
+    - ports:
+        - protocol: TCP
+          port: 443
+    {{- include "centaur.gcpMetadataEgress" . | nindent 4 }}
+{{- end }}

@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CredentialKind {
@@ -130,7 +131,11 @@ pub struct SecretSource {
     pub source_type: String,
     pub config: Map<String, Value>,
     pub secret: Option<String>,
+    #[serde(default)]
+    pub secret_uid: Uuid,
     pub broker_access_token: Option<String>,
+    #[serde(default)]
+    pub broker_secret_uid: Option<Uuid>,
     #[serde(default)]
     pub broker_expires_at: Option<i64>,
     pub role: Option<String>,

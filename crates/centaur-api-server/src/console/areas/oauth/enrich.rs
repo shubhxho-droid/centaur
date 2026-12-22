@@ -57,9 +57,10 @@ pub(super) async fn enrich_after_connect(pool: &PgPool, credential_id: i64) -> R
     let encryption = OauthEncryption::from_env()
         .ok_or_else(|| "console encryption keys are not configured".to_owned())?;
     let access_token = encryption
-        .decrypt(
+        .decrypt_for_row(
             ciphertext,
             centaur_crypto::EncryptContext::BrokerCredentialsAccessToken,
+            credential.secret_uid,
         )
         .await
         .map_err(|error| error.to_string())?;

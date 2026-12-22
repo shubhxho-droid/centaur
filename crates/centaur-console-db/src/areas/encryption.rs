@@ -1,17 +1,15 @@
 //! Console's database column encryption.
 //!
-//! Several Console attributes are encrypted at rest (`secret_sources.secret`,
-//! `oauth_apps.client_secret`, `broker_credentials.*`, `bots.slack_*`).
-//!
 //! When `api-rs` starts up, it initializes the global [`SecretCipher`] via
 //! [`init_global_cipher`] (using Cloud KMS/HSM when `CENTAUR_KMS_KEY_NAME` is
-//! set, with optional legacy Active Record fallback). Tests and local callers
-//! that do not call `init_global_cipher` fall back lazily to legacy env vars
+//! set, or a local KEK for OSS/dev). Tests and local callers that do not call
+//! `init_global_cipher` fall back lazily to legacy env vars
 //! (`CENTAUR_CONSOLE_AR_ENCRYPTION_*`).
 
 use std::sync::{Arc, OnceLock};
 
-use centaur_crypto::{EncryptContext, SecretCipher};
+use centaur_crypto::{EncryptContext, PinnedDek, SecretCipher};
+use uuid::Uuid;
 
 use crate::{Error, Result};
 
@@ -32,7 +30,8 @@ pub fn keys() -> Result<(String, String)> {
             Ok((primary_key, salt))
         }
         _ => Err(Error::InvalidData(
-            "CENTAUR_KMS_KEY_NAME or CENTAUR_CONSOLE_AR_ENCRYPTION_PRIMARY_KEY and \
+            "CENTAUR_KMS_KEY_NAME, CENTAUR_LOCAL_KEK, or \
+             CENTAUR_CONSOLE_AR_ENCRYPTION_PRIMARY_KEY and \
              CENTAUR_CONSOLE_AR_ENCRYPTION_KEY_DERIVATION_SALT must be set to read or \
              write Console secret values"
                 .to_owned(),
@@ -41,7 +40,7 @@ pub fn keys() -> Result<(String, String)> {
 }
 
 /// Returns the active [`SecretCipher`], preferring the startup-initialized
-/// cipher (KMS or local) and falling back to legacy env vars in tests.
+/// cipher and falling back to legacy env vars in tests.
 pub fn global_cipher() -> Result<Arc<SecretCipher>> {
     if let Some(cipher) = GLOBAL_CIPHER.get() {
         return Ok(Arc::clone(cipher));
@@ -56,12 +55,25 @@ pub fn global_cipher() -> Result<Arc<SecretCipher>> {
         .map_err(|message| Error::InvalidData(message.clone()))
 }
 
-pub async fn encrypt(plaintext: &str, ctx: EncryptContext) -> Result<String> {
+pub async fn pin_active_dek() -> Result<PinnedDek> {
     let cipher = global_cipher()?;
-    Ok(cipher.encrypt(plaintext, ctx).await?)
+    Ok(cipher.pin_active_dek().await?)
 }
 
-pub async fn decrypt(ciphertext: &str, ctx: EncryptContext) -> Result<String> {
+pub async fn encrypt_for_row(
+    plaintext: &str,
+    ctx: EncryptContext,
+    secret_uid: Uuid,
+) -> Result<(Option<i64>, String)> {
     let cipher = global_cipher()?;
-    Ok(cipher.decrypt(ciphertext, ctx).await?)
+    Ok(cipher.encrypt_for_row(plaintext, ctx, secret_uid).await?)
+}
+
+pub async fn decrypt_for_row(
+    ciphertext: &str,
+    ctx: EncryptContext,
+    secret_uid: Uuid,
+) -> Result<String> {
+    let cipher = global_cipher()?;
+    Ok(cipher.decrypt_for_row(ciphertext, ctx, secret_uid).await?)
 }

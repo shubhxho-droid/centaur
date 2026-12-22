@@ -310,6 +310,7 @@ impl Grantee {
 #[derive(Clone, Debug, PartialEq, sqlx::FromRow)]
 pub struct SourceRow {
     pub id: i64,
+    pub secret_uid: uuid::Uuid,
     pub source_type: String,
     pub config: Value,
     pub secret: Option<String>,
@@ -837,7 +838,7 @@ pub(crate) async fn load_sources(
         return Ok(Default::default());
     };
     let rows: Vec<OwnedSourceRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {owner_column} AS owner_id, id, source_type, config, secret, role, role_kind, \
+        "SELECT {owner_column} AS owner_id, id, secret_uid, source_type, config, secret, role, role_kind, \
          broker_credential_id FROM secret_sources WHERE {owner_column} = ANY($1) ORDER BY id"
     )))
     .bind(ids)

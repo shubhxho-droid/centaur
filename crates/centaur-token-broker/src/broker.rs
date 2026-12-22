@@ -83,6 +83,10 @@ impl Broker {
         else {
             return Ok(None);
         };
+        // Pin the active DEK before calling the upstream token endpoint so a
+        // transient KMS failure cannot discard a newly rotated single-use
+        // refresh token.
+        let pinned_dek = self.encryption.pin_active_dek().await?;
         let credential = &due.credential;
         let outcome = match grants::refresh(credential, &self.client).await {
             Ok(Outcome::Refreshed {
@@ -98,8 +102,9 @@ impl Broker {
                 };
                 store::record_refresh(
                     &mut transaction,
-                    &self.encryption,
+                    &pinned_dek,
                     id,
+                    &due,
                     now,
                     Refreshed {
                         access_token: &token.access_token,

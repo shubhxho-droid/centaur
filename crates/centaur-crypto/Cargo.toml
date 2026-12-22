@@ -7,17 +7,19 @@ repository.workspace = true
 
 [dependencies]
 active-record-encryption = { path = "../active-record-encryption" }
-aes-gcm = "0.11"
+aes-gcm = { version = "0.11", features = ["zeroize"] }
 async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
 getrandom = "0.4"
+pbkdf2 = "0.13"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sqlx = { workspace = true, features = ["chrono", "uuid"] }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync", "time"] }
+tokio = { workspace = true, features = ["fs", "sync", "time"] }
 tracing.workspace = true
 uuid.workspace = true
 zeroize = "1.9"

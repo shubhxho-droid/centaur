@@ -840,9 +840,10 @@ async fn callback_inner(
     {
         Some(ciphertext) => match OauthEncryption::from_env() {
             Some(encryption) => encryption
-                .decrypt(
+                .decrypt_for_row(
                     ciphertext,
                     centaur_crypto::EncryptContext::OauthAppsClientSecret,
+                    app.secret_uid,
                 )
                 .await
                 .ok(),
@@ -1149,6 +1150,8 @@ mod tests {
             provider: "custom".to_owned(),
             client_id: "public-client-id".to_owned(),
             client_secret: None,
+            secret_uid: uuid::Uuid::nil(),
+            encryption_dek_id: None,
             allowed_scopes: vec!["mcp:tools".to_owned()],
             provider_config,
             enabled: true,

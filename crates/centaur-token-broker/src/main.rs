@@ -29,18 +29,6 @@ struct Config {
     database_url: String,
     #[arg(long, env = "IRON_CONTROL_DATABASE_NAME")]
     database_name: Option<String>,
-    #[arg(
-        long,
-        env = "IRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY",
-        hide_env_values = true
-    )]
-    active_record_primary_key: Option<String>,
-    #[arg(
-        long,
-        env = "IRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT",
-        hide_env_values = true
-    )]
-    active_record_key_derivation_salt: Option<String>,
     /// Seconds between checks for credentials due for refresh.
     #[arg(long, env = "TOKEN_BROKER_POLL_INTERVAL_SECONDS", default_value_t = 15, value_parser = clap::value_parser!(u64).range(1..))]
     poll_interval_seconds: u64,
@@ -97,10 +85,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "IRON_CONTROL_AR_ENCRYPTION_PRIMARY_KEY",
         "IRON_CONTROL_AR_ENCRYPTION_KEY_DERIVATION_SALT",
     )?);
-    let _ = (
-        &config.active_record_primary_key,
-        &config.active_record_key_derivation_salt,
-    );
     let broker = Broker {
         pool,
         encryption,

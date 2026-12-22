@@ -212,25 +212,25 @@ function EncryptionPage() {
                 {data.kms_error && <p className="text-xs text-destructive">{data.kms_error}</p>}
               </div>
 
-              {isKms && (
+              {data.kms_key_name && (
                 <div className="flex flex-wrap items-center gap-2">
                   <ConfirmDialog
-                    title={data.active_dek_id ? "Rotate active DEK?" : "Enable KMS encryption (mint DEK #1)?"}
+                    title={data.active_dek_id ? "Rotate active DEK?" : "Mint initial DEK (#1)?"}
                     description={
                       data.active_dek_id
-                        ? "This mints a new active DEK wrapped by Cloud KMS. Existing rows remain readable until backfilled."
-                        : "Make sure api-rs, proxy-sync, token-broker, and company-context are all running the KMS-capable build before enabling v2 writes."
+                        ? "This mints a new active DEK. Existing rows remain readable until backfilled."
+                        : "Make sure api-rs, proxy-sync, token-broker, and company-context are all running the envelope-encryption build before enabling v2 writes."
                     }
-                    confirmLabel={data.active_dek_id ? "Rotate DEK" : "Enable KMS"}
+                    confirmLabel={data.active_dek_id ? "Rotate DEK" : "Mint DEK #1"}
                     onConfirm={onRotate}
                     trigger={
-                      <Button size="sm" disabled={rotate.pending || data.kms_healthy === false}>
-                        {data.active_dek_id ? "Rotate DEK" : "Enable KMS Encryption"}
+                      <Button size="sm" disabled={rotate.pending || data.kms_healthy === false || Boolean(activeBackfill)}>
+                        {data.active_dek_id ? "Rotate DEK" : isKms ? "Enable KMS Encryption" : "Mint Initial DEK"}
                       </Button>
                     }
                   />
 
-                  {data.deks.length > 0 && (
+                  {isKms && data.deks.length > 0 && (
                     <Button
                       variant="secondary"
                       size="sm"

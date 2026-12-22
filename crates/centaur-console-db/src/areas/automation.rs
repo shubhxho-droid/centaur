@@ -3177,16 +3177,27 @@ pub async fn save_personal_ssh_key(
             .execute(&mut *tx)
             .await?;
             if let Some(secret) = secret {
+                let secret_uid: uuid::Uuid = sqlx::query_scalar(
+                    "SELECT secret_uid FROM secret_sources WHERE ssh_key_secret_id = $1 FOR UPDATE",
+                )
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+                let (dek_id, encrypted) = encryption
+                    .encrypt_for_row(
+                        secret,
+                        centaur_crypto::EncryptContext::SecretSourcesSecret,
+                        secret_uid,
+                    )
+                    .await?;
                 sqlx::query(
-                    "UPDATE secret_sources SET secret = $2, updated_at = now() \
+                    "UPDATE secret_sources \
+                     SET secret = $2, encryption_dek_id = $3, updated_at = now() \
                      WHERE ssh_key_secret_id = $1",
                 )
                 .bind(id)
-                .bind(
-                    encryption
-                        .encrypt(secret, centaur_crypto::EncryptContext::SecretSourcesSecret)
-                        .await?,
-                )
+                .bind(encrypted)
+                .bind(dek_id)
                 .execute(&mut *tx)
                 .await?;
             }
@@ -3202,20 +3213,23 @@ pub async fn save_personal_ssh_key(
             .bind(owner_id)
             .fetch_one(&mut *tx)
             .await?;
+            let secret_uid = uuid::Uuid::new_v4();
+            let (dek_id, encrypted) = encryption
+                .encrypt_for_row(
+                    secret.unwrap_or_default(),
+                    centaur_crypto::EncryptContext::SecretSourcesSecret,
+                    secret_uid,
+                )
+                .await?;
             sqlx::query(
-                "INSERT INTO secret_sources (ssh_key_secret_id, source_type, secret, config, \
-                     created_at, updated_at) \
-                 VALUES ($1, 'control_plane', $2, '{}'::jsonb, now(), now())",
+                "INSERT INTO secret_sources (ssh_key_secret_id, secret_uid, encryption_dek_id, \
+                     source_type, secret, config, created_at, updated_at) \
+                 VALUES ($1, $2, $3, 'control_plane', $4, '{}'::jsonb, now(), now())",
             )
             .bind(id)
-            .bind(
-                encryption
-                    .encrypt(
-                        secret.unwrap_or_default(),
-                        centaur_crypto::EncryptContext::SecretSourcesSecret,
-                    )
-                    .await?,
-            )
+            .bind(secret_uid)
+            .bind(dek_id)
+            .bind(encrypted)
             .execute(&mut *tx)
             .await?;
         }

@@ -141,10 +141,11 @@ async fn insert_app(
     scopes: &[String],
     provider_config: &serde_json::Map<String, Value>,
 ) -> i64 {
-    let secret = encryption()
-        .encrypt(
+    let (_, secret) = encryption()
+        .encrypt_for_row(
             "client-secret",
             centaur_crypto::EncryptContext::OauthAppsClientSecret,
+            uuid::Uuid::new_v4(),
         )
         .await
         .unwrap();
@@ -196,21 +197,25 @@ async fn insert_credential(
     .bind(created_by)
     .bind(
         encryption
-            .encrypt(
+            .encrypt_for_row(
                 "access-token",
                 centaur_crypto::EncryptContext::BrokerCredentialsAccessToken,
+                uuid::Uuid::new_v4(),
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .1,
     )
     .bind(
         encryption
-            .encrypt(
+            .encrypt_for_row(
                 "refresh-token",
                 centaur_crypto::EncryptContext::BrokerCredentialsRefreshToken,
+                uuid::Uuid::new_v4(),
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .1,
     )
     .fetch_one(pool)
     .await
@@ -364,9 +369,10 @@ async fn console_oauth_apps_crud_validates_and_guards_deletes() {
     assert_ne!(row.0, "created-secret");
     assert_eq!(
         encryption()
-            .decrypt(
+            .decrypt_for_row(
                 &row.0,
-                centaur_crypto::EncryptContext::OauthAppsClientSecret
+                centaur_crypto::EncryptContext::OauthAppsClientSecret,
+                uuid::Uuid::nil(),
             )
             .await
             .unwrap(),
@@ -517,9 +523,10 @@ async fn broker_credentials_encrypt_write_only_values_and_merge_headers() {
     assert_ne!(row.0, "broker-secret");
     assert_eq!(
         encryption()
-            .decrypt(
+            .decrypt_for_row(
                 &row.0,
-                centaur_crypto::EncryptContext::BrokerCredentialsClientSecret
+                centaur_crypto::EncryptContext::BrokerCredentialsClientSecret,
+                uuid::Uuid::nil(),
             )
             .await
             .unwrap(),
@@ -527,9 +534,10 @@ async fn broker_credentials_encrypt_write_only_values_and_merge_headers() {
     );
     let stored_headers: Value = serde_json::from_str(
         &encryption()
-            .decrypt(
+            .decrypt_for_row(
                 &row.1,
                 centaur_crypto::EncryptContext::BrokerCredentialsTokenEndpointHeaders,
+                uuid::Uuid::nil(),
             )
             .await
             .unwrap(),
@@ -568,9 +576,10 @@ async fn broker_credentials_encrypt_write_only_values_and_merge_headers() {
     .unwrap();
     let stored_headers: Value = serde_json::from_str(
         &encryption()
-            .decrypt(
+            .decrypt_for_row(
                 &stored,
                 centaur_crypto::EncryptContext::BrokerCredentialsTokenEndpointHeaders,
+                uuid::Uuid::nil(),
             )
             .await
             .unwrap(),
@@ -856,9 +865,10 @@ async fn consent_flow_start_callback_provider_error_and_success() {
     assert_eq!(email.as_deref(), Some("flow@example.test"));
     assert_eq!(
         encryption()
-            .decrypt(
+            .decrypt_for_row(
                 access_token.as_deref().unwrap(),
                 centaur_crypto::EncryptContext::BrokerCredentialsAccessToken,
+                uuid::Uuid::nil(),
             )
             .await
             .unwrap(),

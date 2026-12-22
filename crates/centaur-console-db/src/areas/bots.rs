@@ -18,6 +18,7 @@ use crate::timestamp;
 use crate::validation::rules::matches;
 use crate::{FieldErrors, Result};
 use centaur_crypto::EncryptContext;
+use uuid::Uuid;
 
 pub const BOT_ACCESS_MODES: &[&str] = &["everyone", "roles"];
 pub const BOT_THINKING_LEVELS: &[&str] =
@@ -29,6 +30,7 @@ pub const BOT_MODEL_MAX_CHARS: usize = 128;
 const BOT_COLUMNS: &str = "id, slug, name, description, principal_id, system_prompt, \
     model, thinking_level, \
     access_mode, slack_app_id, slack_bot_user_id, slack_bot_token, slack_signing_secret, \
+    secret_uid, encryption_dek_id, \
     enabled, created_by_id, created_at, updated_at";
 
 #[derive(Debug)]
@@ -88,6 +90,8 @@ pub struct BotRow {
     pub slack_bot_user_id: Option<String>,
     pub slack_bot_token: Option<String>,
     pub slack_signing_secret: Option<String>,
+    pub secret_uid: Uuid,
+    pub encryption_dek_id: Option<i64>,
     pub enabled: bool,
     pub created_by_id: Option<i64>,
     pub created_at: PrimitiveDateTime,
@@ -413,7 +417,12 @@ pub async fn resolve_bot_slack_token(pool: &PgPool, ident: &str) -> BotResult<St
             "bot {ident:?} does not have a Slack app configured"
         ))
     })?;
-    let token = encryption::decrypt(encrypted_token, EncryptContext::BotsSlackBotToken).await?;
+    let token = encryption::decrypt_for_row(
+        encrypted_token,
+        EncryptContext::BotsSlackBotToken,
+        row.secret_uid,
+    )
+    .await?;
     if token.trim().is_empty() {
         return Err(BotError::Internal(format!(
             "bot {ident:?} has an empty Slack bot token"
@@ -533,14 +542,24 @@ pub async fn create_bot(
         return Err(BotError::Validation(errors));
     }
 
-    let encrypted_token = match slack_bot_token.as_deref() {
-        Some(raw) => Some(encryption::encrypt(raw, EncryptContext::BotsSlackBotToken).await?),
-        None => None,
-    };
-    let encrypted_secret = match slack_signing_secret.as_deref() {
-        Some(raw) => Some(encryption::encrypt(raw, EncryptContext::BotsSlackSigningSecret).await?),
-        None => None,
-    };
+    let secret_uid = Uuid::new_v4();
+    let (encrypted_token, encrypted_secret, encryption_dek_id) =
+        if slack_bot_token.is_some() || slack_signing_secret.is_some() {
+            let pinned = encryption::pin_active_dek().await?;
+            let token = slack_bot_token
+                .as_deref()
+                .map(|raw| pinned.encrypt(raw, EncryptContext::BotsSlackBotToken, secret_uid))
+                .transpose()
+                .map_err(crate::Error::from)?;
+            let secret = slack_signing_secret
+                .as_deref()
+                .map(|raw| pinned.encrypt(raw, EncryptContext::BotsSlackSigningSecret, secret_uid))
+                .transpose()
+                .map_err(crate::Error::from)?;
+            (token, secret, pinned.dek_id())
+        } else {
+            (None, None, None)
+        };
 
     let now = timestamp::now();
     let mut tx = pool.begin().await?;
@@ -554,8 +573,9 @@ pub async fn create_bot(
         "INSERT INTO public.bots (
             slug, name, description, principal_id, system_prompt, model, thinking_level,
             access_mode, slack_app_id, slack_bot_user_id, slack_bot_token, slack_signing_secret,
+            secret_uid, encryption_dek_id,
             enabled, created_by_id, created_at, updated_at
-         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
          RETURNING {BOT_COLUMNS}"
     )))
     .bind(&slug)
@@ -570,6 +590,8 @@ pub async fn create_bot(
     .bind(&slack_bot_user_id)
     .bind(&encrypted_token)
     .bind(&encrypted_secret)
+    .bind(secret_uid)
+    .bind(encryption_dek_id)
     .bind(input.enabled)
     .bind(created_by)
     .bind(now)
@@ -650,20 +672,103 @@ pub async fn update_bot(
     };
     // Distinguish explicit `null` (clear) from an empty/omitted secret string
     // (keep the stored encrypted value when staying connected).
-    let slack_bot_token = match input.slack_bot_token {
-        Some(None) => None,
-        Some(Some(raw)) if !raw.trim().is_empty() => {
-            Some(encryption::encrypt(raw.trim(), EncryptContext::BotsSlackBotToken).await?)
-        }
-        _ => existing.slack_bot_token.clone(),
+    let incoming_token = match input.slack_bot_token {
+        Some(None) => Some(None),
+        Some(Some(raw)) if !raw.trim().is_empty() => Some(Some(raw.trim().to_owned())),
+        _ => None,
     };
-    let slack_signing_secret = match input.slack_signing_secret {
-        Some(None) => None,
-        Some(Some(raw)) if !raw.trim().is_empty() => {
-            Some(encryption::encrypt(raw.trim(), EncryptContext::BotsSlackSigningSecret).await?)
-        }
-        _ => existing.slack_signing_secret.clone(),
+    let incoming_secret = match input.slack_signing_secret {
+        Some(None) => Some(None),
+        Some(Some(raw)) if !raw.trim().is_empty() => Some(Some(raw.trim().to_owned())),
+        _ => None,
     };
+
+    let mut encryption_dek_id = existing.encryption_dek_id;
+    let (slack_bot_token, slack_signing_secret) =
+        if incoming_token.is_some() || incoming_secret.is_some() {
+            let token_will_exist = match &incoming_token {
+                Some(v) => v.is_some(),
+                None => existing.slack_bot_token.is_some(),
+            };
+            let secret_will_exist = match &incoming_secret {
+                Some(v) => v.is_some(),
+                None => existing.slack_signing_secret.is_some(),
+            };
+            if !token_will_exist && !secret_will_exist {
+                encryption_dek_id = None;
+                (None, None)
+            } else {
+                let pinned = encryption::pin_active_dek().await?;
+                let needs_reencrypt_preserved = existing.encryption_dek_id != pinned.dek_id();
+                let token = match incoming_token {
+                    Some(None) => None,
+                    Some(Some(raw)) => Some(
+                        pinned
+                            .encrypt(&raw, EncryptContext::BotsSlackBotToken, existing.secret_uid)
+                            .map_err(crate::Error::from)?,
+                    ),
+                    None => match existing.slack_bot_token.as_deref() {
+                        Some(stored) if needs_reencrypt_preserved => {
+                            let plain = encryption::decrypt_for_row(
+                                stored,
+                                EncryptContext::BotsSlackBotToken,
+                                existing.secret_uid,
+                            )
+                            .await?;
+                            Some(
+                                pinned
+                                    .encrypt(
+                                        &plain,
+                                        EncryptContext::BotsSlackBotToken,
+                                        existing.secret_uid,
+                                    )
+                                    .map_err(crate::Error::from)?,
+                            )
+                        }
+                        other => other.map(ToOwned::to_owned),
+                    },
+                };
+                let secret = match incoming_secret {
+                    Some(None) => None,
+                    Some(Some(raw)) => Some(
+                        pinned
+                            .encrypt(
+                                &raw,
+                                EncryptContext::BotsSlackSigningSecret,
+                                existing.secret_uid,
+                            )
+                            .map_err(crate::Error::from)?,
+                    ),
+                    None => match existing.slack_signing_secret.as_deref() {
+                        Some(stored) if needs_reencrypt_preserved => {
+                            let plain = encryption::decrypt_for_row(
+                                stored,
+                                EncryptContext::BotsSlackSigningSecret,
+                                existing.secret_uid,
+                            )
+                            .await?;
+                            Some(
+                                pinned
+                                    .encrypt(
+                                        &plain,
+                                        EncryptContext::BotsSlackSigningSecret,
+                                        existing.secret_uid,
+                                    )
+                                    .map_err(crate::Error::from)?,
+                            )
+                        }
+                        other => other.map(ToOwned::to_owned),
+                    },
+                };
+                encryption_dek_id = pinned.dek_id();
+                (token, secret)
+            }
+        } else {
+            (
+                existing.slack_bot_token.clone(),
+                existing.slack_signing_secret.clone(),
+            )
+        };
 
     let has_slack = slack_app_id.is_some()
         || slack_bot_user_id.is_some()
@@ -720,9 +825,10 @@ pub async fn update_bot(
              slack_bot_user_id = $9,
              slack_bot_token = $10,
              slack_signing_secret = $11,
-             enabled = $12,
-             updated_at = $13
-         WHERE id = $14",
+             encryption_dek_id = $12,
+             enabled = $13,
+             updated_at = $14
+         WHERE id = $15",
     )
     .bind(&name)
     .bind(&description)
@@ -735,6 +841,7 @@ pub async fn update_bot(
     .bind(&slack_bot_user_id)
     .bind(&slack_bot_token)
     .bind(&slack_signing_secret)
+    .bind(encryption_dek_id)
     .bind(enabled)
     .bind(now)
     .bind(existing.id)
@@ -811,13 +918,21 @@ pub async fn list_active_slack_bots(pool: &PgPool) -> Result<Vec<BotSlackRuntime
         else {
             continue;
         };
-        let Ok(bot_token) =
-            encryption::decrypt(&encrypted_token, EncryptContext::BotsSlackBotToken).await
+        let Ok(bot_token) = encryption::decrypt_for_row(
+            &encrypted_token,
+            EncryptContext::BotsSlackBotToken,
+            row.secret_uid,
+        )
+        .await
         else {
             continue;
         };
-        let Ok(signing_secret) =
-            encryption::decrypt(&encrypted_secret, EncryptContext::BotsSlackSigningSecret).await
+        let Ok(signing_secret) = encryption::decrypt_for_row(
+            &encrypted_secret,
+            EncryptContext::BotsSlackSigningSecret,
+            row.secret_uid,
+        )
+        .await
         else {
             continue;
         };

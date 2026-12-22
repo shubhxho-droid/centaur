@@ -21,11 +21,12 @@ pub use flow::{
 
 use std::collections::HashMap;
 
-use centaur_crypto::{EncryptContext, SecretCipher};
+use centaur_crypto::{EncryptContext, PinnedDek, SecretCipher};
 use serde_json::{Map, Value};
 use sqlx::{PgPool, types::Json};
 use std::sync::Arc;
 use time::{Duration, PrimitiveDateTime};
+use uuid::Uuid;
 
 use crate::Result;
 use crate::model::{
@@ -145,12 +146,32 @@ impl OauthEncryption {
         Some(Self { inner: cipher })
     }
 
-    pub async fn encrypt(&self, plaintext: &str, ctx: EncryptContext) -> Result<String> {
-        Ok(self.inner.encrypt(plaintext, ctx).await?)
+    pub async fn pin_active_dek(&self) -> Result<PinnedDek> {
+        Ok(self.inner.pin_active_dek().await?)
     }
 
-    pub async fn decrypt(&self, ciphertext: &str, ctx: EncryptContext) -> Result<String> {
-        Ok(self.inner.decrypt(ciphertext, ctx).await?)
+    pub async fn encrypt_for_row(
+        &self,
+        plaintext: &str,
+        ctx: EncryptContext,
+        secret_uid: Uuid,
+    ) -> Result<(Option<i64>, String)> {
+        Ok(self
+            .inner
+            .encrypt_for_row(plaintext, ctx, secret_uid)
+            .await?)
+    }
+
+    pub async fn decrypt_for_row(
+        &self,
+        ciphertext: &str,
+        ctx: EncryptContext,
+        secret_uid: Uuid,
+    ) -> Result<String> {
+        Ok(self
+            .inner
+            .decrypt_for_row(ciphertext, ctx, secret_uid)
+            .await?)
     }
 }
 
@@ -166,6 +187,8 @@ pub struct OauthApp {
     pub provider: String,
     pub client_id: String,
     pub client_secret: Option<String>,
+    pub secret_uid: Uuid,
+    pub encryption_dek_id: Option<i64>,
     #[sqlx(json)]
     pub allowed_scopes: Vec<String>,
     #[sqlx(json)]
@@ -275,6 +298,8 @@ pub struct NewOauthApp {
     pub provider: String,
     pub client_id: String,
     pub client_secret: Option<String>,
+    pub secret_uid: Uuid,
+    pub encryption_dek_id: Option<i64>,
     pub allowed_scopes: Vec<String>,
     pub provider_config: Map<String, Value>,
     pub enabled: bool,
@@ -294,6 +319,8 @@ pub async fn insert_oauth_app(pool: &PgPool, app: &NewOauthApp) -> Result<i64> {
             "provider",
             "client_id",
             "client_secret",
+            "secret_uid",
+            "encryption_dek_id",
             "allowed_scopes",
             "provider_config",
             "enabled",
@@ -311,6 +338,8 @@ pub async fn insert_oauth_app(pool: &PgPool, app: &NewOauthApp) -> Result<i64> {
         .bind(&app.provider)
         .bind(&app.client_id)
         .bind(&app.client_secret)
+        .bind(app.secret_uid)
+        .bind(app.encryption_dek_id)
         .bind(Json(&app.allowed_scopes))
         .bind(Json(&app.provider_config))
         .bind(app.enabled)
@@ -340,6 +369,7 @@ pub async fn update_oauth_app(
             "provider",
             "client_id",
             "client_secret",
+            "encryption_dek_id",
             "allowed_scopes",
             "provider_config",
             "enabled",
@@ -355,6 +385,7 @@ pub async fn update_oauth_app(
         .bind(&app.provider)
         .bind(&app.client_id)
         .bind(client_secret)
+        .bind(app.encryption_dek_id)
         .bind(Json(&app.allowed_scopes))
         .bind(Json(&app.provider_config))
         .bind(app.enabled)
@@ -392,6 +423,8 @@ pub struct BrokerCredential {
     pub token_endpoint_headers: Option<String>,
     pub access_token: Option<String>,
     pub refresh_token: Option<String>,
+    pub secret_uid: Uuid,
+    pub encryption_dek_id: Option<i64>,
     pub expires_at: Option<PrimitiveDateTime>,
     pub last_refresh: Option<PrimitiveDateTime>,
     pub next_attempt_at: Option<PrimitiveDateTime>,
@@ -449,9 +482,10 @@ impl BrokerCredential {
             return Ok(Map::new());
         };
         let json = encryption
-            .decrypt(
+            .decrypt_for_row(
                 ciphertext,
                 EncryptContext::BrokerCredentialsTokenEndpointHeaders,
+                self.secret_uid,
             )
             .await?;
         match serde_json::from_str::<Value>(&json) {
@@ -582,6 +616,8 @@ pub struct BrokerCredentialWrite {
     pub private_key: Option<String>,
     pub token_endpoint_headers: Option<String>,
     pub refresh_token: Option<String>,
+    pub secret_uid: Uuid,
+    pub encryption_dek_id: Option<i64>,
     pub early_refresh_fraction: f64,
     pub early_refresh_slack_seconds: i32,
     pub max_refresh_interval_seconds: i32,
@@ -614,6 +650,8 @@ pub async fn insert_broker_credential(
             "private_key",
             "token_endpoint_headers",
             "refresh_token",
+            "secret_uid",
+            "encryption_dek_id",
             "early_refresh_slack_seconds",
             "early_refresh_fraction",
             "max_refresh_interval_seconds",
@@ -639,6 +677,8 @@ pub async fn insert_broker_credential(
         .bind(&credential.private_key)
         .bind(&credential.token_endpoint_headers)
         .bind(&credential.refresh_token)
+        .bind(credential.secret_uid)
+        .bind(credential.encryption_dek_id)
         .bind(credential.early_refresh_slack_seconds)
         .bind(credential.early_refresh_fraction)
         .bind(credential.max_refresh_interval_seconds)
@@ -678,6 +718,7 @@ pub async fn update_broker_credential(
             "private_key",
             "token_endpoint_headers",
             "refresh_token",
+            "encryption_dek_id",
             "early_refresh_fraction",
             "early_refresh_slack_seconds",
             "max_refresh_interval_seconds",
@@ -700,6 +741,7 @@ pub async fn update_broker_credential(
         .bind(&values.private_key)
         .bind(&values.token_endpoint_headers)
         .bind(&values.refresh_token)
+        .bind(values.encryption_dek_id)
         .bind(values.early_refresh_fraction)
         .bind(values.early_refresh_slack_seconds)
         .bind(values.max_refresh_interval_seconds)
@@ -773,15 +815,15 @@ pub async fn disconnect_broker_credential(
     encryption: &OauthEncryption,
 ) -> Result<Option<DisconnectedTokens>> {
     let mut tx = pool.begin().await?;
-    let row: Option<(Option<String>, Option<String>)> =
+    let row: Option<(Uuid, Option<String>, Option<String>)> =
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT access_token, refresh_token FROM {} WHERE id = $1 FOR UPDATE",
+            "SELECT secret_uid, access_token, refresh_token FROM {} WHERE id = $1 FOR UPDATE",
             BrokerCredentialModel::TABLE
         )))
         .bind(id)
         .fetch_optional(&mut *tx)
         .await?;
-    let Some((access_token, refresh_token)) = row else {
+    let Some((secret_uid, access_token, refresh_token)) = row else {
         tx.rollback().await?;
         return Ok(None);
     };
@@ -789,7 +831,11 @@ pub async fn disconnect_broker_credential(
         refresh_token: match refresh_token {
             Some(ciphertext) => Some(
                 encryption
-                    .decrypt(&ciphertext, EncryptContext::BrokerCredentialsRefreshToken)
+                    .decrypt_for_row(
+                        &ciphertext,
+                        EncryptContext::BrokerCredentialsRefreshToken,
+                        secret_uid,
+                    )
                     .await?,
             ),
             None => None,
@@ -797,7 +843,11 @@ pub async fn disconnect_broker_credential(
         access_token: match access_token {
             Some(ciphertext) => Some(
                 encryption
-                    .decrypt(&ciphertext, EncryptContext::BrokerCredentialsAccessToken)
+                    .decrypt_for_row(
+                        &ciphertext,
+                        EncryptContext::BrokerCredentialsAccessToken,
+                        secret_uid,
+                    )
                     .await?,
             ),
             None => None,

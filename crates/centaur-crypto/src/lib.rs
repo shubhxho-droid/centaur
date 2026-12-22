@@ -1,19 +1,28 @@
 //! Envelope encryption for Centaur Console secrets backed by Google Cloud KMS
-//! (Cloud HSM or software protection level), with backwards-compatible fallback
-//! to legacy Active Record env-var encryption for OSS / local deployments and
-//! zero-downtime migrations.
+//! (Cloud HSM or software protection level) or a local KEK, with read-only
+//! fallback for legacy Active Record ciphertexts during one-time upgrades.
+//!
+//! v2 ciphertexts use a flat, non-JSON wire format:
+//! `v2.<dek_id>.<base64url_nopad(12B_nonce || ciphertext || 16B_tag)>`
+//! with AES-256-GCM AAD bound to `v2:{dek_id}:{table}:{column}:{secret_uid}`.
 
 pub mod cipher;
 pub mod kek;
 
 pub use cipher::{
-    BackfillBatchResult, DekRecord, DekState, EncryptionMode, EncryptionStatus, RewrapSummary,
-    SecretCipher, TableMigrationCount,
+    BackfillBatchResult, DekRecord, DekState, EncryptionMode, EncryptionStatus, PinnedDek,
+    RewrapSummary, SecretCipher, TableMigrationCount,
 };
-pub use kek::{GcpKmsKekProvider, KekProvider, MemoryKekProvider, WrappedDek};
+pub use kek::{
+    GcpKmsKekProvider, GcpWorkloadIdentityAuth, KekProvider, LocalKekProvider, MemoryKekProvider,
+    WrappedDek,
+};
 
-use serde::Deserialize;
 use thiserror::Error;
+use uuid::Uuid;
+
+/// Prefix for v2 flat envelopes (`v2.<dek_id>.<b64url>`).
+pub const V2_PREFIX: &str = "v2.";
 
 /// Canonical `(table, column)` context bound as AES-256-GCM AAD on v2 envelopes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -105,9 +114,14 @@ impl EncryptContext {
         }
     }
 
-    /// Associated authenticated data for v2 AES-256-GCM encryption.
-    pub fn v2_aad(self, dek_id: i64) -> String {
-        format!("v2:{dek_id}:{}:{}", self.table(), self.column())
+    /// Associated authenticated data for v2 AES-256-GCM encryption, binding
+    /// DEK ID, table, column, and immutable row `secret_uid`.
+    pub fn v2_aad(self, dek_id: i64, secret_uid: Uuid) -> String {
+        format!(
+            "v2:{dek_id}:{}:{}:{secret_uid}",
+            self.table(),
+            self.column()
+        )
     }
 }
 
@@ -118,52 +132,59 @@ pub enum EnvelopeKind {
     V2 { dek_id: i64 },
 }
 
-#[derive(Deserialize)]
-struct EnvelopeProbe {
-    #[serde(default)]
-    v: Option<u32>,
-    #[serde(default)]
-    dek: Option<i64>,
-}
-
-/// Inspects a stored ciphertext JSON string without decrypting it.
+/// Inspects a stored ciphertext without decrypting it.
 pub fn inspect_envelope(raw: &str) -> Result<EnvelopeKind, CryptoError> {
-    let probe: EnvelopeProbe = serde_json::from_str(raw)
-        .map_err(|_| CryptoError::InvalidEnvelope("ciphertext is not valid JSON".to_owned()))?;
-    match probe.v {
-        None => Ok(EnvelopeKind::LegacyActiveRecord),
-        Some(2) => {
-            let dek_id = probe.dek.ok_or_else(|| {
-                CryptoError::InvalidEnvelope("v2 envelope missing dek field".to_owned())
-            })?;
-            Ok(EnvelopeKind::V2 { dek_id })
+    if let Some(rest) = raw.strip_prefix(V2_PREFIX) {
+        let Some((dek_str, payload)) = rest.split_once('.') else {
+            return Err(CryptoError::InvalidEnvelope(
+                "malformed v2 envelope".to_owned(),
+            ));
+        };
+        if payload.is_empty() {
+            return Err(CryptoError::InvalidEnvelope(
+                "empty v2 envelope payload".to_owned(),
+            ));
         }
-        Some(other) => Err(CryptoError::UnsupportedVersion(other)),
+        let dek_id = dek_str
+            .parse::<i64>()
+            .map_err(|_| CryptoError::InvalidEnvelope("invalid v2 dek_id".to_owned()))?;
+        return Ok(EnvelopeKind::V2 { dek_id });
     }
+    if raw.trim_start().starts_with('{') {
+        return Ok(EnvelopeKind::LegacyActiveRecord);
+    }
+    Err(CryptoError::InvalidEnvelope(
+        "unrecognized ciphertext format".to_owned(),
+    ))
 }
 
 #[derive(Debug, Error)]
 pub enum CryptoError {
     #[error(
-        "encryption is not configured: set CENTAUR_KMS_KEY_NAME or legacy AR encryption env vars"
+        "encryption is not configured: set CENTAUR_KMS_KEY_NAME, CENTAUR_LOCAL_KEK, or legacy AR encryption env vars"
     )]
     NotConfigured,
-    #[error("KMS provider is not configured")]
+    #[error("KMS/KEK provider is not configured")]
     KmsNotConfigured,
     #[error("legacy Active Record encryption key is not configured to decrypt legacy ciphertext")]
     LegacyKeyUnavailable,
     #[error("no active DEK found in data_encryption_keys")]
     NoActiveDek,
+    #[error("target DEK {0} is no longer active")]
+    TargetDekNoLongerActive(i64),
     #[error("DEK {0} not found")]
     DekNotFound(i64),
     #[error("DEK {0} is retired and cannot be used")]
     DekRetired(i64),
     #[error("DEK {dek_id} still encrypts {remaining} row(s) and cannot be retired")]
     DekStillInUse { dek_id: i64, remaining: i64 },
+    #[error("DEK {dek_id} cannot be retired until {retry_after_seconds}s after rotation")]
+    DekGracePeriodActive {
+        dek_id: i64,
+        retry_after_seconds: i64,
+    },
     #[error("invalid envelope: {0}")]
     InvalidEnvelope(String),
-    #[error("unsupported envelope version: {0}")]
-    UnsupportedVersion(u32),
     #[error("crypto operation failed: {0}")]
     Crypto(String),
     #[error("legacy encryption error: {0}")]

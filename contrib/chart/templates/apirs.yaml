@@ -91,6 +91,10 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ $apiRsName }}
+  {{- with .Values.apiRs.serviceAccountAnnotations }}
+  annotations:
+{{ toYaml . | nindent 4 }}
+  {{- end }}
   labels:
 {{ include "centaur.componentLabels" (dict "root" . "component" "api-rs") | nindent 4 }}
 ---

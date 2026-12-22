@@ -177,10 +177,10 @@ impl Fixture {
     /// A due credential for the token endpoint, with client `cid`, scopes
     /// `a b`, and the given encrypted columns.
     async fn credential(&self, grant: &str, encrypted: &[(&str, &str)]) -> i64 {
-        let id = sqlx::query_scalar(
+        let (id, secret_uid): (i64, uuid::Uuid) = sqlx::query_as(
             "INSERT INTO broker_credentials (foreign_id, \"grant\", token_endpoint, client_id, \
                  scopes, created_by_id, created_at, updated_at) \
-             VALUES ($1, $2, $3, 'cid', '[\"a\", \"b\"]', $4, now(), now()) RETURNING id",
+             VALUES ($1, $2, $3, 'cid', '[\"a\", \"b\"]', $4, now(), now()) RETURNING id, secret_uid",
         )
         .bind(self.name(grant))
         .bind(grant)
@@ -201,12 +201,17 @@ impl Fixture {
                 "token_endpoint_headers" => EncryptContext::BrokerCredentialsTokenEndpointHeaders,
                 other => panic!("unexpected encrypted column {other}"),
             };
-            let ct = self.encryption.encrypt(value, ctx).await.unwrap();
+            let (dek_id, ct) = self
+                .encryption
+                .encrypt_for_row(value, ctx, secret_uid)
+                .await
+                .unwrap();
             sqlx::query(sqlx::AssertSqlSafe(format!(
-                "UPDATE broker_credentials SET {column} = $2 WHERE id = $1"
+                "UPDATE broker_credentials SET {column} = $2, encryption_dek_id = $3 WHERE id = $1"
             )))
             .bind(id)
             .bind(ct)
+            .bind(dek_id)
             .execute(&self.pool)
             .await
             .unwrap();
@@ -216,20 +221,23 @@ impl Fixture {
 
     /// Links `credential` to a new OAuth app for `provider`.
     async fn link_oauth_app(&self, credential: i64, provider: &str, client_id: &str, secret: &str) {
-        let encrypted_secret = self
+        let secret_uid = uuid::Uuid::new_v4();
+        let (dek_id, encrypted_secret) = self
             .encryption
-            .encrypt(secret, EncryptContext::OauthAppsClientSecret)
+            .encrypt_for_row(secret, EncryptContext::OauthAppsClientSecret, secret_uid)
             .await
             .unwrap();
         let app: i64 = sqlx::query_scalar(
-            "INSERT INTO oauth_apps (slug, provider, client_id, client_secret, created_by_id, \
+            "INSERT INTO oauth_apps (slug, provider, client_id, client_secret, secret_uid, encryption_dek_id, created_by_id, \
                  created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, now(), now()) RETURNING id",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, now(), now()) RETURNING id",
         )
         .bind(self.name(provider))
         .bind(provider)
         .bind(client_id)
         .bind(encrypted_secret)
+        .bind(secret_uid)
+        .bind(dek_id)
         .bind(self.admin)
         .fetch_one(&self.pool)
         .await
@@ -317,18 +325,23 @@ impl Fixture {
 
     async fn stored(&self, credential: i64) -> Stored {
         let row = sqlx::query(
-            "SELECT access_token, refresh_token, expires_at, next_attempt_at, failure_count, \
-                 dead, dead_reason \
+            "SELECT secret_uid, access_token, refresh_token, expires_at, next_attempt_at, \
+                 failure_count, dead, dead_reason \
              FROM broker_credentials WHERE id = $1",
         )
         .bind(credential)
         .fetch_one(&self.pool)
         .await
         .unwrap();
+        let secret_uid: uuid::Uuid = row.get("secret_uid");
         let access_token = match row.get::<Option<String>, _>("access_token") {
             Some(value) => Some(
                 self.encryption
-                    .decrypt(&value, EncryptContext::BrokerCredentialsAccessToken)
+                    .decrypt_for_row(
+                        &value,
+                        EncryptContext::BrokerCredentialsAccessToken,
+                        secret_uid,
+                    )
                     .await
                     .unwrap(),
             ),
@@ -337,7 +350,11 @@ impl Fixture {
         let refresh_token = match row.get::<Option<String>, _>("refresh_token") {
             Some(value) => Some(
                 self.encryption
-                    .decrypt(&value, EncryptContext::BrokerCredentialsRefreshToken)
+                    .decrypt_for_row(
+                        &value,
+                        EncryptContext::BrokerCredentialsRefreshToken,
+                        secret_uid,
+                    )
                     .await
                     .unwrap(),
             ),

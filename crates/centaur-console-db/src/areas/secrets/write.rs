@@ -180,12 +180,11 @@ async fn write_console_once(
 ) -> std::result::Result<WriteResult, WriteError> {
     let mut transaction = pool.begin().await?;
     let (existing, was_new) = resolve_target(&mut transaction, kind, target).await?;
-    let existing_secret = match existing
-        .as_ref()
-        .and_then(SecretRow::source)
-        .and_then(|source| source.secret.as_deref())
-    {
-        Some(raw) => Some(decrypt(raw).await?),
+    let existing_secret = match existing.as_ref().and_then(SecretRow::source) {
+        Some(source) => match source.secret.as_deref() {
+            Some(raw) => Some(decrypt(raw, source.secret_uid).await?),
+            None => None,
+        },
         None => None,
     };
 
@@ -449,7 +448,11 @@ pub(super) async fn stored_plaintexts(
     let mut out = Vec::with_capacity(row.sources.len());
     for source in &row.sources {
         let value = match source.secret.as_deref() {
-            Some(raw) => Some(decrypt(raw).await.map_err(WriteError::Internal)?),
+            Some(raw) => Some(
+                decrypt(raw, source.secret_uid)
+                    .await
+                    .map_err(WriteError::Internal)?,
+            ),
             None => None,
         };
         out.push(value);
@@ -853,6 +856,8 @@ async fn replace_nested(
             "secret_sources",
             &[
                 owner_column,
+                "secret_uid",
+                "encryption_dek_id",
                 "source_type",
                 "config",
                 "secret",
@@ -862,12 +867,20 @@ async fn replace_nested(
             ],
         );
         for source in &document.sources {
-            let encrypted = match source.secret.as_deref() {
-                Some(raw) => Some(super::encrypt(raw).await.map_err(WriteError::Internal)?),
-                None => None,
+            let secret_uid = uuid::Uuid::new_v4();
+            let (encryption_dek_id, encrypted) = match source.secret.as_deref() {
+                Some(raw) => {
+                    let (dek_id, ct) = super::encrypt(raw, secret_uid)
+                        .await
+                        .map_err(WriteError::Internal)?;
+                    (dek_id, Some(ct))
+                }
+                None => (None, None),
             };
             sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(id)
+                .bind(secret_uid)
+                .bind(encryption_dek_id)
                 .bind(source.source_type.clone().unwrap_or_default())
                 .bind(source.config.clone())
                 .bind(encrypted)

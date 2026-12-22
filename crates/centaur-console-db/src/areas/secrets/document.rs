@@ -1572,14 +1572,22 @@ pub(crate) fn blank(value: Option<&str>) -> bool {
 }
 
 /// Decrypts an inline source value (`secret_sources.secret` is encrypted).
-pub async fn decrypt(value: &str) -> Result<String> {
-    crate::areas::encryption::decrypt(value, centaur_crypto::EncryptContext::SecretSourcesSecret)
-        .await
+pub async fn decrypt(value: &str, secret_uid: uuid::Uuid) -> Result<String> {
+    crate::areas::encryption::decrypt_for_row(
+        value,
+        centaur_crypto::EncryptContext::SecretSourcesSecret,
+        secret_uid,
+    )
+    .await
 }
 
-pub(crate) async fn encrypt(value: &str) -> Result<String> {
-    crate::areas::encryption::encrypt(value, centaur_crypto::EncryptContext::SecretSourcesSecret)
-        .await
+pub(crate) async fn encrypt(value: &str, secret_uid: uuid::Uuid) -> Result<(Option<i64>, String)> {
+    crate::areas::encryption::encrypt_for_row(
+        value,
+        centaur_crypto::EncryptContext::SecretSourcesSecret,
+        secret_uid,
+    )
+    .await
 }
 
 impl Document {

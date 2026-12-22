@@ -115,6 +115,7 @@ pub struct FlowCredential {
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct EnrichmentCredential {
     pub id: i64,
+    pub secret_uid: uuid::Uuid,
     pub name: Option<String>,
     pub provider_subject: Option<String>,
     pub provider_email: Option<String>,
@@ -134,7 +135,7 @@ pub async fn find_enrichment_credential(
     credential_id: i64,
 ) -> Result<Option<EnrichmentCredential>> {
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT c.id, c.name, c.provider_subject, c.provider_email, c.access_token, \
+        "SELECT c.id, c.secret_uid, c.name, c.provider_subject, c.provider_email, c.access_token, \
          c.scopes, a.provider, s.id AS static_secret_id, s.name AS static_secret_name \
          FROM {} c JOIN {} a ON a.id = c.oauth_app_id \
          LEFT JOIN {} s ON s.broker_credential_id = c.id WHERE c.id = $1",
@@ -241,24 +242,28 @@ pub async fn upsert_flow_credential(
 ) -> Result<FlowCredential> {
     let existing =
         credential_for_app_subject(&mut *connection, app.id, &new.provider_subject).await?;
-    let access_token = encryption
-        .encrypt(
-            &write_values.access_token,
-            centaur_crypto::EncryptContext::BrokerCredentialsAccessToken,
-        )
-        .await?;
-    let refresh_token = match write_values.refresh_token.as_deref() {
-        Some(token) => Some(
-            encryption
-                .encrypt(
+    let pinned = encryption.pin_active_dek().await?;
+    let Some(existing) = existing else {
+        let secret_uid = uuid::Uuid::new_v4();
+        let access_token = pinned
+            .encrypt(
+                &write_values.access_token,
+                centaur_crypto::EncryptContext::BrokerCredentialsAccessToken,
+                secret_uid,
+            )
+            .map_err(crate::Error::from)?;
+        let refresh_token = write_values
+            .refresh_token
+            .as_deref()
+            .map(|token| {
+                pinned.encrypt(
                     token,
                     centaur_crypto::EncryptContext::BrokerCredentialsRefreshToken,
+                    secret_uid,
                 )
-                .await?,
-        ),
-        None => None,
-    };
-    let Some(existing) = existing else {
+            })
+            .transpose()
+            .map_err(crate::Error::from)?;
         let sql = write::insert_returning_sql(
             BrokerCredentialModel::TABLE,
             &[
@@ -270,6 +275,8 @@ pub async fn upsert_flow_credential(
                 "token_endpoint",
                 "external_user_key",
                 "created_by_id",
+                "secret_uid",
+                "encryption_dek_id",
                 "access_token",
                 "refresh_token",
                 "scopes",
@@ -291,6 +298,8 @@ pub async fn upsert_flow_credential(
             .bind(&new.token_endpoint)
             .bind(&new.external_user_key)
             .bind(new.created_by_id)
+            .bind(secret_uid)
+            .bind(pinned.dek_id())
             .bind(&access_token)
             .bind(&refresh_token)
             .bind(Json(&write_values.scopes))
@@ -304,13 +313,32 @@ pub async fn upsert_flow_credential(
             .await?);
     };
     // Reload under the same row lock the token broker and disconnect use.
-    sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT id FROM {} WHERE id = $1 FOR UPDATE",
+    let secret_uid: uuid::Uuid = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT secret_uid FROM {} WHERE id = $1 FOR UPDATE",
         BrokerCredentialModel::TABLE
     )))
     .bind(existing.id)
-    .execute(&mut *connection)
+    .fetch_one(&mut *connection)
     .await?;
+    let access_token = pinned
+        .encrypt(
+            &write_values.access_token,
+            centaur_crypto::EncryptContext::BrokerCredentialsAccessToken,
+            secret_uid,
+        )
+        .map_err(crate::Error::from)?;
+    let refresh_token = write_values
+        .refresh_token
+        .as_deref()
+        .map(|token| {
+            pinned.encrypt(
+                token,
+                centaur_crypto::EncryptContext::BrokerCredentialsRefreshToken,
+                secret_uid,
+            )
+        })
+        .transpose()
+        .map_err(crate::Error::from)?;
     let sql = write::update_sql(
         BrokerCredentialModel::TABLE,
         &[
@@ -319,6 +347,7 @@ pub async fn upsert_flow_credential(
             "labels",
             "refresh_token",
             "access_token",
+            "encryption_dek_id",
             "expires_at",
             "last_refresh",
             "failure_count",
@@ -335,6 +364,7 @@ pub async fn upsert_flow_credential(
         .bind(Json(&write_values.labels))
         .bind(&refresh_token)
         .bind(&access_token)
+        .bind(pinned.dek_id())
         .bind(write_values.expires_at)
         .bind(write_values.last_refresh)
         .bind(0_i32)

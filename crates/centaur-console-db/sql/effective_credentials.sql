@@ -165,7 +165,8 @@ sources AS (
                 CASE WHEN bc.expires_at IS NOT NULL
                           AND NOT bc.dead
                           AND bc.expires_at > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
-                     THEN FLOOR(EXTRACT(EPOCH FROM (bc.expires_at AT TIME ZONE 'UTC')))::bigint END))
+                     THEN FLOOR(EXTRACT(EPOCH FROM (bc.expires_at AT TIME ZONE 'UTC')))::bigint END,
+                'broker_secret_uid', bc.secret_uid))
             ORDER BY sr.source_id
         ) AS sources
     FROM source_rows AS sr

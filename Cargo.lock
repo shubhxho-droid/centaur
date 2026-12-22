@@ -733,6 +733,7 @@ dependencies = [
  "time",
  "tokio",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -745,9 +746,11 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "getrandom 0.4.4",
+ "pbkdf2",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
@@ -1045,6 +1048,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "uuid",
 ]
 
 [[package]]

@@ -362,6 +362,10 @@ struct Write {
     reset_refresh_state: bool,
     #[garde(skip)]
     foreign_id_in_database: Option<String>,
+    #[garde(skip)]
+    secret_uid: uuid::Uuid,
+    #[garde(skip)]
+    encryption_dek_id: Option<i64>,
 }
 
 #[derive(Default)]
@@ -407,6 +411,8 @@ impl Write {
             incoming: IncomingSecrets::default(),
             reset_refresh_state: false,
             foreign_id_in_database: None,
+            secret_uid: uuid::Uuid::new_v4(),
+            encryption_dek_id: None,
         }
     }
 
@@ -437,6 +443,8 @@ impl Write {
             incoming: IncomingSecrets::default(),
             reset_refresh_state: false,
             foreign_id_in_database: credential.foreign_id.clone(),
+            secret_uid: credential.secret_uid,
+            encryption_dek_id: credential.encryption_dek_id,
         }
     }
 
@@ -543,9 +551,10 @@ impl Write {
         let ciphertext = self.stored.token_endpoint_headers.as_deref()?;
         let encryption = OauthEncryption::from_env()?;
         let json = encryption
-            .decrypt(
+            .decrypt_for_row(
                 ciphertext,
                 centaur_crypto::EncryptContext::BrokerCredentialsTokenEndpointHeaders,
+                self.secret_uid,
             )
             .await
             .ok()?;
@@ -721,92 +730,162 @@ enum HeadersValue {
     Invalid,
 }
 
-async fn encrypt_secret(
+async fn resolve_column(
     encryption: &OauthEncryption,
-    value: Option<&str>,
+    pinned: &centaur_crypto::PinnedDek,
+    incoming: Option<&str>,
+    stored: Option<&str>,
+    reencrypt_stored: bool,
     ctx: centaur_crypto::EncryptContext,
+    secret_uid: uuid::Uuid,
 ) -> Result<Option<String>, ConsoleError> {
-    match value {
-        Some(value) => Ok(Some(
-            encryption
-                .encrypt(value, ctx)
-                .await
+    if let Some(value) = incoming {
+        return Ok(Some(
+            pinned
+                .encrypt(value, ctx, secret_uid)
+                .map_err(centaur_console_db::Error::from)
                 .map_err(ConsoleError::from)?,
-        )),
-        None => Ok(None),
+        ));
+    }
+    match stored {
+        Some(ct) if reencrypt_stored => {
+            let plain = encryption
+                .decrypt_for_row(ct, ctx, secret_uid)
+                .await
+                .map_err(ConsoleError::from)?;
+            Ok(Some(
+                pinned
+                    .encrypt(&plain, ctx, secret_uid)
+                    .map_err(centaur_console_db::Error::from)
+                    .map_err(ConsoleError::from)?,
+            ))
+        }
+        other => Ok(other.map(ToOwned::to_owned)),
     }
 }
 
 async fn write_values(
     write: &Write,
     headers: &HeadersValue,
-) -> Result<(StoredSecrets, Option<String>), ConsoleError> {
+) -> Result<(StoredSecrets, Option<String>, Option<i64>), ConsoleError> {
     use centaur_crypto::EncryptContext;
     let encryption = OauthEncryption::from_env().ok_or_else(config_failure)?;
+    let pinned = encryption
+        .pin_active_dek()
+        .await
+        .map_err(ConsoleError::from)?;
+    let reencrypt_stored = write.encryption_dek_id != pinned.dek_id();
+    let uid = write.secret_uid;
+
     let stored = StoredSecrets {
-        client_secret: encrypt_secret(
+        client_secret: resolve_column(
             &encryption,
+            &pinned,
             write.incoming.client_secret.as_deref(),
+            write.stored.client_secret.as_deref(),
+            reencrypt_stored,
             EncryptContext::BrokerCredentialsClientSecret,
+            uid,
         )
-        .await?
-        .or_else(|| write.stored.client_secret.clone()),
-        refresh_token: encrypt_secret(
+        .await?,
+        refresh_token: resolve_column(
             &encryption,
+            &pinned,
             write.incoming.refresh_token.as_deref(),
+            write.stored.refresh_token.as_deref(),
+            reencrypt_stored,
             EncryptContext::BrokerCredentialsRefreshToken,
+            uid,
         )
-        .await?
-        .or_else(|| write.stored.refresh_token.clone()),
-        username: encrypt_secret(
+        .await?,
+        username: resolve_column(
             &encryption,
+            &pinned,
             write.incoming.username.as_deref(),
+            write.stored.username.as_deref(),
+            reencrypt_stored,
             EncryptContext::BrokerCredentialsUsername,
+            uid,
         )
-        .await?
-        .or_else(|| write.stored.username.clone()),
-        password: encrypt_secret(
+        .await?,
+        password: resolve_column(
             &encryption,
+            &pinned,
             write.incoming.password.as_deref(),
+            write.stored.password.as_deref(),
+            reencrypt_stored,
             EncryptContext::BrokerCredentialsPassword,
+            uid,
         )
-        .await?
-        .or_else(|| write.stored.password.clone()),
-        api_key: encrypt_secret(
+        .await?,
+        api_key: resolve_column(
             &encryption,
+            &pinned,
             write.incoming.api_key.as_deref(),
+            write.stored.api_key.as_deref(),
+            reencrypt_stored,
             EncryptContext::BrokerCredentialsApiKey,
+            uid,
         )
-        .await?
-        .or_else(|| write.stored.api_key.clone()),
+        .await?,
         private_key: if write.grant != "github_app" || write.incoming.clear_private_key {
             None
         } else {
-            encrypt_secret(
+            resolve_column(
                 &encryption,
+                &pinned,
                 write.incoming.private_key.as_deref(),
+                write.stored.private_key.as_deref(),
+                reencrypt_stored,
                 EncryptContext::BrokerCredentialsPrivateKey,
+                uid,
             )
             .await?
-            .or_else(|| write.stored.private_key.clone())
         },
         token_endpoint_headers: match headers {
-            HeadersValue::Stored(value) => value.clone(),
+            HeadersValue::Stored(value) => {
+                resolve_column(
+                    &encryption,
+                    &pinned,
+                    None,
+                    value.as_deref(),
+                    reencrypt_stored,
+                    EncryptContext::BrokerCredentialsTokenEndpointHeaders,
+                    uid,
+                )
+                .await?
+            }
             HeadersValue::Clear | HeadersValue::Invalid => None,
             HeadersValue::Object(headers) => {
                 let json = serde_json::to_string(&Value::Object(headers.clone()))
                     .map_err(ConsoleError::internal)?;
                 Some(
-                    encryption
-                        .encrypt(&json, EncryptContext::BrokerCredentialsTokenEndpointHeaders)
-                        .await
+                    pinned
+                        .encrypt(
+                            &json,
+                            EncryptContext::BrokerCredentialsTokenEndpointHeaders,
+                            uid,
+                        )
+                        .map_err(centaur_console_db::Error::from)
                         .map_err(ConsoleError::from)?,
                 )
             }
         },
     };
+    let has_any_secret = stored.client_secret.is_some()
+        || stored.refresh_token.is_some()
+        || stored.username.is_some()
+        || stored.password.is_some()
+        || stored.api_key.is_some()
+        || stored.private_key.is_some()
+        || stored.token_endpoint_headers.is_some();
+    let dek_id = if has_any_secret {
+        pinned.dek_id()
+    } else {
+        None
+    };
     let headers_ciphertext = stored.token_endpoint_headers.clone();
-    Ok((stored, headers_ciphertext))
+    Ok((stored, headers_ciphertext, dek_id))
 }
 
 async fn save_credential(
@@ -852,7 +931,7 @@ async fn save_credential(
             return Err(errors.into());
         }
     }
-    let (stored, headers_ciphertext) = write_values(&write, &headers).await?;
+    let (stored, headers_ciphertext, encryption_dek_id) = write_values(&write, &headers).await?;
     let row = BrokerCredentialWrite {
         id: write.id,
         foreign_id: write.foreign_id.clone(),
@@ -870,6 +949,8 @@ async fn save_credential(
         private_key: stored.private_key.clone(),
         token_endpoint_headers: headers_ciphertext.clone(),
         refresh_token: stored.refresh_token.clone(),
+        secret_uid: write.secret_uid,
+        encryption_dek_id,
         early_refresh_fraction: write.early_refresh_fraction,
         early_refresh_slack_seconds: write.early_refresh_slack_seconds,
         max_refresh_interval_seconds: write.max_refresh_interval_seconds,

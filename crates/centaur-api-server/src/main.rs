@@ -67,6 +67,14 @@ async fn main() -> Result<(), ServerError> {
                 ));
             }
             Err(error) => {
+                if std::env::var("CENTAUR_KMS_KEY_NAME")
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty())
+                {
+                    return Err(ServerError::Io(std::io::Error::other(format!(
+                        "CENTAUR_KMS_KEY_NAME is set but Console encryption cipher failed to initialize: {error}"
+                    ))));
+                }
                 warn!(%error, "Console database encryption cipher not configured");
             }
         }

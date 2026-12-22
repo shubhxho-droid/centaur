@@ -155,8 +155,9 @@ pub(crate) async fn source_value(
         };
         let value = match values {
             SecretValues::Live(encryption) => {
+                let uid = source.broker_secret_uid.unwrap_or_default();
                 encryption
-                    .decrypt(raw, EncryptContext::BrokerCredentialsAccessToken)
+                    .decrypt_for_row(raw, EncryptContext::BrokerCredentialsAccessToken, uid)
                     .await?
             }
             // Without decrypting, any stored token counts as deliverable.
@@ -178,7 +179,7 @@ pub(crate) async fn source_value(
         let value = match values {
             SecretValues::Live(encryption) => {
                 encryption
-                    .decrypt(raw, EncryptContext::SecretSourcesSecret)
+                    .decrypt_for_row(raw, EncryptContext::SecretSourcesSecret, source.secret_uid)
                     .await?
             }
             SecretValues::Redacted => REDACTED.to_owned(),

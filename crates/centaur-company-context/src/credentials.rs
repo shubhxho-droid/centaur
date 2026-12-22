@@ -252,6 +252,7 @@ impl ConsoleCredentials {
         let row = sqlx::query(
             r#"
             SELECT credentials.id,
+                   credentials.secret_uid,
                    credentials.access_token,
                    credentials.expires_at,
                    credentials.scopes,
@@ -293,7 +294,11 @@ impl ConsoleCredentials {
         Ok(GoogleCredential {
             id: credential_id,
             access_token: self
-                .decrypt_required(row.try_get("access_token")?, "Google broker access token")
+                .decrypt_required(
+                    row.try_get("access_token")?,
+                    row.try_get("secret_uid")?,
+                    "Google broker access token",
+                )
                 .await?,
             provider_email: row
                 .try_get::<Option<String>, _>("provider_email")?
@@ -363,7 +368,8 @@ impl ConsoleCredentials {
     pub async fn granola_credential(&self, credential_id: i64) -> Result<GranolaCredential> {
         let row = sqlx::query(
             r#"
-            SELECT credentials.access_token,
+            SELECT credentials.secret_uid,
+                   credentials.access_token,
                    credentials.expires_at,
                    credentials.provider_email,
                    credentials.provider_subject
@@ -395,7 +401,11 @@ impl ConsoleCredentials {
         Ok(GranolaCredential {
             id: credential_id,
             access_token: self
-                .decrypt_required(row.try_get("access_token")?, "Granola broker access token")
+                .decrypt_required(
+                    row.try_get("access_token")?,
+                    row.try_get("secret_uid")?,
+                    "Granola broker access token",
+                )
                 .await?,
             provider_email: row
                 .try_get::<Option<String>, _>("provider_email")?
@@ -535,7 +545,8 @@ impl ConsoleCredentials {
         }
         let row = sqlx::query(
             r#"
-            SELECT credentials.access_token,
+            SELECT credentials.secret_uid,
+                   credentials.access_token,
                    credentials.expires_at,
                    credentials.scopes
             FROM broker_credentials credentials
@@ -567,7 +578,11 @@ impl ConsoleCredentials {
         Ok(SlackCredential {
             id: credential_id,
             access_token: self
-                .decrypt_required(row.try_get("access_token")?, "Slack broker access token")
+                .decrypt_required(
+                    row.try_get("access_token")?,
+                    row.try_get("secret_uid")?,
+                    "Slack broker access token",
+                )
                 .await?,
             conversation_types: conversation_types(&scopes, &self.slack_conversation_types),
             can_read_files: scopes.iter().any(|scope| scope == "files:read"),
@@ -670,12 +685,17 @@ impl ConsoleCredentials {
     async fn decrypt_required(
         &self,
         encrypted: Option<String>,
+        secret_uid: uuid::Uuid,
         description: &str,
     ) -> Result<String> {
         let encrypted = encrypted.with_context(|| format!("{description} is absent"))?;
         let value = self
             .encryption
-            .decrypt(&encrypted, EncryptContext::BrokerCredentialsAccessToken)
+            .decrypt_for_row(
+                &encrypted,
+                EncryptContext::BrokerCredentialsAccessToken,
+                secret_uid,
+            )
             .await
             .with_context(|| format!("decrypt {description}"))?;
         if value.trim().is_empty() {
@@ -942,9 +962,13 @@ mod tests {
         assert!(credentials.ready().await);
 
         // A live Drive credential makes a deployment that syncs Drive ready.
-        let access_token = credentials
+        let (_, access_token) = credentials
             .encryption
-            .encrypt("token", EncryptContext::BrokerCredentialsAccessToken)
+            .encrypt_for_row(
+                "token",
+                EncryptContext::BrokerCredentialsAccessToken,
+                uuid::Uuid::new_v4(),
+            )
             .await
             .unwrap();
         sqlx::query(

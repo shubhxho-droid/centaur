@@ -153,20 +153,9 @@ spec:
     - ports:
         - protocol: TCP
           port: 443
-{{- if and $tokenBroker.serviceAccountName (not $wiAudience) }}
-    # GKE Workload Identity metadata server for token-broker only
+{{- if and (or $tokenBroker.serviceAccountName .Values.encryption.kms.enabled) (not $wiAudience) }}
+    # GKE Workload Identity metadata server for token-broker
     # (169.254.169.252:988 is required on GKE Dataplane V2).
-    - to:
-        - ipBlock:
-            cidr: 169.254.169.254/32
-      ports:
-        - protocol: TCP
-          port: 80
-    - to:
-        - ipBlock:
-            cidr: 169.254.169.252/32
-      ports:
-        - protocol: TCP
-          port: 988
+    {{- include "centaur.gcpMetadataEgress" . | nindent 4 }}
 {{- end }}
 {{- end }}

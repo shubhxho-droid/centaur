@@ -1,5 +1,6 @@
-//! Console Admin: Database Encryption (Cloud KMS / Cloud HSM envelope
-//! encryption, DEK rotation, KEK re-wrap, and Absurd-backed online backfill).
+//! Console Admin: Database Encryption (Cloud KMS / Cloud HSM & local KEK
+//! envelope encryption, DEK rotation, KEK re-wrap, and Absurd-backed online
+//! backfill).
 
 use std::{sync::Arc, time::Duration};
 
@@ -42,6 +43,7 @@ struct BackfillSummary {
     target_dek_id: i64,
     total_scanned: u64,
     total_reencrypted: u64,
+    total_skipped_errors: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -124,6 +126,7 @@ pub(crate) async fn start_encryption_worker(
     let worker = Arc::new(absurd.start_worker(WorkerOptions {
         worker_id: Some("centaur-api-rs-console-encryption-worker".to_owned()),
         concurrency: 1,
+        fatal_on_lease_timeout: false,
         on_error: Some(Arc::new(|error| {
             warn!(%error, queue = ENCRYPTION_QUEUE, "console encryption absurd worker error");
         })),
@@ -138,6 +141,7 @@ pub(crate) async fn start_encryption_worker(
             interval.tick().await;
             loop {
                 interval.tick().await;
+                let date_key = format!("kek-rewrap-{}", Utc::now().format("%Y-%m-%d"));
                 if let Err(error) = scheduler_client
                     .spawn(
                         KEK_REWRAP_TASK,
@@ -145,6 +149,7 @@ pub(crate) async fn start_encryption_worker(
                         SpawnOptions {
                             queue: Some(ENCRYPTION_QUEUE.to_owned()),
                             max_attempts: Some(3),
+                            idempotency_key: Some(date_key),
                             ..Default::default()
                         },
                     )
@@ -173,9 +178,9 @@ async fn run_backfill_task(
 ) -> absurd::Result<BackfillSummary> {
     let mut total_scanned = 0u64;
     let mut total_reencrypted = 0u64;
+    let mut total_skipped_errors = 0u64;
 
     for &table in EncryptContext::TABLES {
-        let mut cursor_id = 0i64;
         let mut batch_index = 0u64;
         loop {
             let step_name = format!("{table}:{batch_index}");
@@ -186,7 +191,7 @@ async fn run_backfill_task(
                     let cipher = Arc::clone(&step_cipher);
                     async move {
                         cipher
-                            .backfill_batch(target_dek_id, table, cursor_id, BACKFILL_BATCH_SIZE)
+                            .backfill_batch(target_dek_id, table, BACKFILL_BATCH_SIZE)
                             .await
                             .map_err(|error| absurd::Error::TaskFailed(Box::new(error)))
                     }
@@ -195,7 +200,7 @@ async fn run_backfill_task(
 
             total_scanned += result.scanned;
             total_reencrypted += result.reencrypted;
-            cursor_id = result.next_cursor_id;
+            total_skipped_errors += result.skipped_errors;
             batch_index += 1;
 
             if result.done {
@@ -207,13 +212,17 @@ async fn run_backfill_task(
 
     info!(
         target_dek_id = params.target_dek_id,
-        total_scanned, total_reencrypted, "completed encryption backfill task"
+        total_scanned,
+        total_reencrypted,
+        total_skipped_errors,
+        "completed encryption backfill task"
     );
 
     Ok(BackfillSummary {
         target_dek_id: params.target_dek_id,
         total_scanned,
         total_reencrypted,
+        total_skipped_errors,
     })
 }
 
@@ -228,14 +237,17 @@ fn map_crypto_error(error: CryptoError) -> ConsoleError {
             ConsoleError::new(StatusCode::BAD_REQUEST, error.to_string())
         }
         CryptoError::DekNotFound(_) => ConsoleError::not_found(error.to_string()),
-        CryptoError::DekStillInUse { .. } | CryptoError::NoActiveDek => {
+        CryptoError::DekStillInUse { .. }
+        | CryptoError::DekGracePeriodActive { .. }
+        | CryptoError::NoActiveDek
+        | CryptoError::TargetDekNoLongerActive(_) => {
             ConsoleError::new(StatusCode::CONFLICT, error.to_string())
         }
         other => ConsoleError::internal(other),
     }
 }
 
-async fn latest_backfill_task(pool: &PgPool) -> Option<BackfillTaskView> {
+async fn latest_backfill_task(pool: &PgPool) -> Result<Option<BackfillTaskView>, sqlx::Error> {
     let row = sqlx::query(
         "SELECT t.task_id::text AS task_id, \
                 t.state, \
@@ -250,23 +262,26 @@ async fn latest_backfill_task(pool: &PgPool) -> Option<BackfillTaskView> {
     )
     .bind(BACKFILL_TASK)
     .fetch_optional(pool)
-    .await
-    .ok()??;
+    .await?;
 
-    Some(BackfillTaskView {
-        task_id: row.try_get("task_id").ok()?,
-        state: row.try_get("state").ok()?,
-        target_dek_id: row.try_get("target_dek_id").ok().flatten(),
-        created_at: row.try_get("created_at").ok()?,
-        updated_at: row.try_get("updated_at").ok()?,
-    })
+    let Some(row) = row else {
+        return Ok(None);
+    };
+
+    Ok(Some(BackfillTaskView {
+        task_id: row.try_get("task_id")?,
+        state: row.try_get("state")?,
+        target_dek_id: row.try_get("target_dek_id")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+    }))
 }
 
 async fn show(State(state): State<AppState>, _user: ConsoleUser) -> Result<Response, ConsoleError> {
     let cipher = cipher()?;
     let status = cipher.status().await.map_err(map_crypto_error)?;
     let backfill_task = match state.db_pool() {
-        Some(pool) => latest_backfill_task(&pool).await,
+        Some(pool) => latest_backfill_task(&pool).await.ok().flatten(),
         None => None,
     };
     Ok(json_data(EncryptionOverview {
@@ -276,9 +291,23 @@ async fn show(State(state): State<AppState>, _user: ConsoleUser) -> Result<Respo
 }
 
 async fn rotate_dek(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     user: ConsoleUser,
 ) -> Result<Response, ConsoleError> {
+    // Reject rotation while a backfill is open to avoid mid-flight churn.
+    if let Some(pool) = state.db_pool()
+        && let Ok(Some(existing)) = latest_backfill_task(&pool).await
+        && matches!(existing.state.as_str(), "pending" | "running" | "sleeping")
+    {
+        return Err(ConsoleError::new(
+            StatusCode::CONFLICT,
+            format!(
+                "cannot rotate DEK while backfill task {} is {}",
+                existing.task_id, existing.state
+            ),
+        ));
+    }
+
     let cipher = cipher()?;
     let dek = cipher
         .rotate_dek(Some(user.id))
@@ -331,18 +360,16 @@ async fn start_backfill(
     user: ConsoleUser,
 ) -> Result<Response, ConsoleError> {
     let cipher = cipher()?;
-    if cipher.mode() != EncryptionMode::Kms {
-        return Err(ConsoleError::bad_request(
-            "KMS mode is not configured (set CENTAUR_KMS_KEY_NAME)",
-        ));
-    }
-    let status = cipher.status().await.map_err(map_crypto_error)?;
-    let target_dek_id = status.active_dek_id.ok_or_else(|| {
-        ConsoleError::new(
-            StatusCode::CONFLICT,
-            "no active DEK exists; mint an initial DEK first",
-        )
-    })?;
+    let target_dek_id = cipher
+        .active_dek_id_uncached()
+        .await
+        .map_err(map_crypto_error)?
+        .ok_or_else(|| {
+            ConsoleError::new(
+                StatusCode::CONFLICT,
+                "no active DEK exists; mint an initial DEK first",
+            )
+        })?;
 
     let absurd = state.encryption_absurd().ok_or_else(|| {
         ConsoleError::new(
@@ -351,8 +378,16 @@ async fn start_backfill(
         )
     })?;
 
-    if let Some(pool) = state.db_pool()
-        && let Some(existing) = latest_backfill_task(&pool).await
+    let pool = state.db_pool().ok_or_else(|| {
+        ConsoleError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "database pool is not ready",
+        )
+    })?;
+
+    if let Some(existing) = latest_backfill_task(&pool)
+        .await
+        .map_err(ConsoleError::internal)?
         && matches!(existing.state.as_str(), "pending" | "running" | "sleeping")
     {
         return Err(ConsoleError::new(
@@ -364,6 +399,9 @@ async fn start_backfill(
         ));
     }
 
+    // Coarse 1-minute idempotency window prevents accidental double-click races.
+    let minute_bucket = Utc::now().timestamp() / 60;
+    let idempotency_key = format!("backfill-dek-{target_dek_id}-{minute_bucket}");
     let spawned = absurd
         .client
         .spawn(
@@ -372,6 +410,7 @@ async fn start_backfill(
             SpawnOptions {
                 queue: Some(ENCRYPTION_QUEUE.to_owned()),
                 max_attempts: Some(3),
+                idempotency_key: Some(idempotency_key),
                 ..Default::default()
             },
         )
@@ -407,11 +446,34 @@ async fn cancel_backfill(
             "encryption backfill worker is not ready",
         )
     })?;
+    let pool = state.db_pool().ok_or_else(|| {
+        ConsoleError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "database pool is not ready",
+        )
+    })?;
+
+    // Only allow cancelling encryption backfill tasks, not arbitrary queue tasks.
+    let exists: Option<bool> = sqlx::query_scalar(
+        "SELECT true FROM absurd.t_console_encryption \
+         WHERE task_id::text = $1 AND task_name = $2",
+    )
+    .bind(&task_id)
+    .bind(BACKFILL_TASK)
+    .fetch_optional(&pool)
+    .await
+    .map_err(ConsoleError::internal)?;
+
+    if exists.is_none() {
+        return Err(ConsoleError::not_found("Backfill task not found"));
+    }
+
     absurd
         .client
         .cancel_task(&task_id, Some(ENCRYPTION_QUEUE))
         .await
         .map_err(ConsoleError::internal)?;
+
     info!(
         task_id = %task_id,
         user_id = user.id,

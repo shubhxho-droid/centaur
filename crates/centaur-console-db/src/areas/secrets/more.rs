@@ -1533,7 +1533,8 @@ AAAECrMSzVG6Cr7yM069kwaaMtntHcjfI/9ETZwo67w6E2eOhVnMDzxUkpdx3B6yA2yvoE\n\
                 created.row.sources[0]
                     .secret
                     .as_deref()
-                    .expect("stored value")
+                    .expect("stored value"),
+                created.row.sources[0].secret_uid,
             )
             .await
             .expect("decrypt"),
