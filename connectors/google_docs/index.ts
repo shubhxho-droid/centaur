@@ -128,16 +128,12 @@ export interface BulletsResult {
   }[];
 }
 
-interface Paragraph {
+interface BulletMatch {
   tab_id: string | null;
   paragraph_index: number;
   start_index: number;
   end_index: number;
-  text: string;
-  has_bullet: boolean;
-}
 
-interface BulletMatch extends Paragraph {
   delete_start: number;
   delete_end: number;
   before: string;
@@ -197,16 +193,6 @@ function documentId(value: string): string {
   throw new Error(`Could not extract a document id from URL: ${value}`);
 }
 
-/** UTF-16 length, matching Docs index units (an astral character counts twice). */
-function utf16Length(text: string): number {
-  let length = 0;
-  for (const character of text) {
-    const code = character.codePointAt(0) ?? 0;
-    length += code > 0xffff ? 2 : 1;
-  }
-  return length;
-}
-
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -217,38 +203,20 @@ function paragraphText(paragraph: { elements?: ParagraphElement[] }): string {
   return text;
 }
 
-function collectParagraphsFromContent(
-  content: StructuralElement[],
-  tabId: string | null,
-  paragraphs: Paragraph[],
-  counters: Record<string, number>,
-): void {
+// Walk paragraphs in Docs order without collecting their text. Table cells
+// and tables of contents participate in the same per-tab numbering.
+function* paragraphs(content: StructuralElement[]): Generator<StructuralElement> {
   for (const element of content) {
     if (element.paragraph) {
-      const key = tabId ?? "";
-      const paragraphIndex = counters[key] ?? 0;
-      counters[key] = paragraphIndex + 1;
-      paragraphs.push({
-        tab_id: tabId,
-        paragraph_index: paragraphIndex,
-        start_index: element.startIndex ?? 0,
-        end_index: element.endIndex ?? 0,
-        text: paragraphText(element.paragraph),
-        has_bullet: element.paragraph.bullet !== undefined,
-      });
+      yield element;
     } else if (element.table) {
       for (const row of element.table.tableRows ?? []) {
         for (const cell of row.tableCells ?? []) {
-          collectParagraphsFromContent(cell.content ?? [], tabId, paragraphs, counters);
+          yield* paragraphs(cell.content ?? []);
         }
       }
     } else if (element.tableOfContents) {
-      collectParagraphsFromContent(
-        element.tableOfContents.content ?? [],
-        tabId,
-        paragraphs,
-        counters,
-      );
+      yield* paragraphs(element.tableOfContents.content ?? []);
     }
   }
 }
@@ -277,28 +245,9 @@ function documentBodies(document: Document): { tabId: string | null; content: St
   return bodies;
 }
 
-function documentParagraphs(document: Document): Paragraph[] {
-  const paragraphs: Paragraph[] = [];
-  const counters: Record<string, number> = {};
-  for (const body of documentBodies(document)) {
-    collectParagraphsFromContent(body.content, body.tabId, paragraphs, counters);
-  }
-  return paragraphs;
-}
-
 function bodyText(content: StructuralElement[]): string {
   let text = "";
-  for (const element of content) {
-    if (element.paragraph) {
-      text += paragraphText(element.paragraph);
-    } else if (element.table) {
-      for (const row of element.table.tableRows ?? []) {
-        for (const cell of row.tableCells ?? []) text += bodyText(cell.content ?? []);
-      }
-    } else if (element.tableOfContents) {
-      text += bodyText(element.tableOfContents.content ?? []);
-    }
-  }
+  for (const element of paragraphs(content)) text += paragraphText(element.paragraph!);
   return text;
 }
 
@@ -311,31 +260,72 @@ function buildBulletMatches(
   const prefix = new RegExp(`^(\\t*)( *)${escapeRegExp(matchPrefix)}`);
   const matches: BulletMatch[] = [];
   let alreadyBulleted = 0;
-  for (const paragraph of documentParagraphs(document)) {
-    if (tabId && paragraph.tab_id !== tabId) continue;
-    const match = prefix.exec(paragraph.text);
-    if (!match) continue;
-    if (paragraph.has_bullet) {
-      alreadyBulleted += 1;
-      continue;
+  const counters = new Map<string | null, number>();
+  for (const body of documentBodies(document)) {
+    if (tabId && body.tabId !== tabId) continue;
+    let index = counters.get(body.tabId) ?? 0;
+    for (const element of paragraphs(body.content)) {
+      const paragraphIndex = index++;
+      const paragraph = element.paragraph!;
+      const text = paragraphText(paragraph);
+      const match = prefix.exec(text);
+      if (!match) continue;
+      if (paragraph.bullet !== undefined) {
+        alreadyBulleted += 1;
+        continue;
+      }
+      const after = text.slice(match[0].length);
+      if (!after.trim()) continue;
+
+      // JS string lengths and Docs offsets both count UTF-16 code units.
+      const start = element.startIndex ?? 0;
+      const nesting = match[1].length;
+      const removed = match[0].length - nesting;
+      matches.push({
+        tab_id: body.tabId,
+        paragraph_index: paragraphIndex,
+        start_index: start,
+        end_index: (element.endIndex ?? 0) - removed,
+        delete_start: start + nesting,
+        delete_end: start + match[0].length,
+        before: text.replace(/\n+$/, ""),
+        after: after.replace(/\n+$/, ""),
+        nesting_level: nesting,
+      });
     }
-    const nestingTabs = match[1];
-    const deletePrefix = `${match[2]}${matchPrefix}`;
-    const textAfterPrefix = paragraph.text.slice(match[0].length);
-    const transformedText = `${nestingTabs}${textAfterPrefix}`;
-    if (!transformedText.trim()) continue;
-    const deleteStart = paragraph.start_index + utf16Length(nestingTabs);
-    matches.push({
-      ...paragraph,
-      delete_start: deleteStart,
-      delete_end: deleteStart + utf16Length(deletePrefix),
-      end_index: paragraph.end_index - utf16Length(deletePrefix),
-      before: paragraph.text.replace(/\n+$/, ""),
-      after: textAfterPrefix.replace(/\n+$/, ""),
-      nesting_level: nestingTabs.length,
-    });
+    counters.set(body.tabId, index);
   }
   return { matches, alreadyBulleted };
+}
+
+function countVerified(document: Document, matches: BulletMatch[]): number {
+  // Matches are still in preview order. Keep a cursor per tab so a missing
+  // or reordered tab cannot shift the remaining comparisons.
+  const targets = new Map<string | null, { matches: BulletMatch[]; next: number; index: number }>();
+  for (const match of matches) {
+    let target = targets.get(match.tab_id);
+    if (!target) {
+      target = { matches: [], next: 0, index: 0 };
+      targets.set(match.tab_id, target);
+    }
+    target.matches.push(match);
+  }
+
+  let verified = 0;
+  for (const body of documentBodies(document)) {
+    const target = targets.get(body.tabId);
+    if (!target || target.next === target.matches.length) continue;
+    for (const element of paragraphs(body.content)) {
+      const match = target.matches[target.next];
+      if (target.index++ !== match.paragraph_index) continue;
+      const paragraph = element.paragraph!;
+      if (paragraph.bullet !== undefined && paragraphText(paragraph).replace(/\n+$/, "") === match.after) {
+        verified++;
+      }
+      if (++target.next === target.matches.length) break;
+    }
+  }
+  return verified;
 }
 
 function checkBulletPreset(bulletPreset: string): void {
@@ -646,17 +636,7 @@ export async function bullets(
   );
 
   const { document: verified } = await get_document({ document_id: summary.document_id }, ctx);
-  const byKey: Record<string, Paragraph> = {};
-  for (const paragraph of documentParagraphs(verified)) {
-    byKey[`${paragraph.tab_id ?? ""}\u0000${paragraph.paragraph_index}`] = paragraph;
-  }
-  let verifiedCount = 0;
-  for (const match of matches) {
-    const paragraph = byKey[`${match.tab_id ?? ""}\u0000${match.paragraph_index}`];
-    if (!paragraph) continue;
-    if (paragraph.has_bullet && paragraph.text.replace(/\n+$/, "") === match.after) verifiedCount += 1;
-  }
   summary.updated_paragraphs = matches.length;
-  summary.verified_paragraphs = verifiedCount;
+  summary.verified_paragraphs = countVerified(verified, matches);
   return summary;
 }
